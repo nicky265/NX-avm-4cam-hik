@@ -60,3 +60,10 @@ Lead 只调度/评审/汇总/提交；所有实现与真机测试由子代理完
 - 证据（命令、日志路径、关键数字）
 - 未解决/风险
 - 不要 git commit；不要改 `hik-quad` 旧仓库。
+
+## 进度（2026-12-04 07:59）
+
+- **C longtest-harness：完成**，提交 `224081d`。`scripts/long_test_09.sh` / `scripts/summarize_long_test.py` / `docs/DIAG_09_TESTPLAN.md` / `docs/DIAG_09_BASELINE.md`；replay 自测 PASS；使用 `--build-dir build-09-a`（默认 build-dir07 为旧目录）。
+- **B stats-health：完成**，提交 `8092e07`。每相机 `cameras[]` + 全局 `health{state,reasons}` 进 `/status` 与 CSV（25→50 列，旧列不变）；`test_stats` 6/6；真机诊断路径待 A 修好后验证。
+- **A live-diag：进行中**。已实现 ROI 复位（`Camera::applyRoi`，先 offset 0 → 尺寸 → 目标 offset，失败回退 1440×1080）；`config/live-09-1840.json`；正在跑 180s/10min 单变量 A/B。首轮 10min raw 1840 结果 11283/12000 帧、18.8fps、29 超时、83 incomplete（较 09 的 6200 帧明显改善，但仍未达 ≥19.5fps/0 incomplete），根因与修复未定稿。
+- 下一步：A 交根因/修复报告后，Lead 用 C 的 harness 复跑 10min + 3 冷启动；再决定 1840 是否可用或降级 1760×1176/1440×1440；最后写 `docs/RESULTS_09.md`。
