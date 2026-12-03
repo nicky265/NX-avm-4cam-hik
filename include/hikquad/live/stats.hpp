@@ -46,6 +46,48 @@ struct Percentiles {
     std::uint64_t count = 0;
 };
 
+/// Per-camera capture health, sampled about once per second from
+/// capture::ChannelDiagnostics (src/live/camera_source_diagnostics.hpp).
+///
+/// The capture-layer counters are cumulative across reconnects. `fps`,
+/// `last_complete_age_ms` and the derived rates are filled by Stats from
+/// successive samples; a camera that has never produced a frame reports
+/// last_complete_age_ms = -1.
+struct CameraHealth {
+    int index = -1;
+    std::string serial;
+    std::uint64_t frames = 0;
+    double fps = 0.0;
+    std::uint64_t incomplete = 0;
+    std::uint64_t timeouts = 0;
+    std::uint64_t reconnects = 0;
+    std::uint64_t watchdog_reconnects = 0;
+    std::uint64_t grab_errors = 0;
+    std::uint64_t incomplete_run = 0;
+    bool open = false;
+    bool failed = false;
+    std::uint64_t last_transport = 0;
+    std::uint64_t last_expected = 0;
+    double last_complete_age_ms = -1.0;
+};
+
+/// Global capture health derived from the per-camera samples.
+///   healthy  - no camera reason active
+///   degraded - exactly one camera has a reason (fps/incomplete/reconnect/
+///              closed/truncation)
+///   storm    - two or more cameras have reasons, or one camera exceeded the
+///              reconnect-storm threshold within the 60 s window
+enum class HealthState { Healthy, Degraded, Storm };
+
+inline const char* healthStateName(HealthState state) noexcept {
+    switch (state) {
+        case HealthState::Healthy: return "healthy";
+        case HealthState::Degraded: return "degraded";
+        case HealthState::Storm: return "storm";
+    }
+    return "healthy";
+}
+
 struct StatsSnapshot {
     double elapsed_s = 0.0;
     std::uint64_t frames = 0;
@@ -61,6 +103,9 @@ struct StatsSnapshot {
     Percentiles skew_ms;
     std::array<std::uint64_t, 4> camera_frames{};
     std::string csv_path;
+    std::vector<CameraHealth> cameras;         ///< per-camera health (may be empty)
+    HealthState health = HealthState::Healthy;  ///< global capture health
+    std::vector<std::string> health_reasons;    ///< human-readable, e.g. "cam0 fps ..."
 };
 
 class Stats {
@@ -88,6 +133,14 @@ public:
     void recordTimeout();
     void recordPairFailed();
     void recordCameraFrame(int camera);
+
+    /// Per-camera health sample (about 1 Hz, e.g. from snapshotCameraChannels).
+    /// Counters are cumulative; Stats derives fps / rates / ages over trailing
+    /// windows. monotonic_ns == 0 means "use the steady clock now"; tests pass an
+    /// explicit monotonic timestamp so no wall-clock sleeps are needed.
+    void recordCameraHealth(const CameraHealth& health, std::int64_t monotonic_ns = 0);
+    void recordCameraHealth(const std::vector<CameraHealth>& cameras,
+                            std::int64_t monotonic_ns = 0);
 
     StatsSnapshot snapshot() const;
     std::string snapshotJson() const;

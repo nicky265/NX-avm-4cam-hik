@@ -79,7 +79,7 @@ void run() {
         }
     }
     CHECK_MSG(lines >= 2, "header + at least one per-second row");  // header + row(s)
-    CHECK_MSG(columns == 25, "csv column count " + std::to_string(columns));
+    CHECK_MSG(columns == 50, "csv column count " + std::to_string(columns));
     std::remove(csv.c_str());
 
     bool watchdog = false;

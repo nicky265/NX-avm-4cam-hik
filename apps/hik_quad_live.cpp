@@ -30,6 +30,9 @@
 #include "hikquad/live/stitch.hpp"
 #include "hikquad/live/stitch_gpu.hpp"
 #include "hikquad/live/sync.hpp"
+// Internal header: the app target only exposes include/, not src/ (CMakeLists is
+// out of scope for this change). ReplayFrameSource reports no channel snapshot.
+#include "../src/live/camera_source_diagnostics.hpp"
 
 namespace {
 
@@ -343,6 +346,10 @@ int main(int argc, char** argv) {
                 std::cerr << "warning: " << status_error << "\n";
             }
         }
+        // P2-C: capture channel diagnostics once per second and feed the
+        // per-camera health view. Replay sources report false; nothing changes.
+        auto last_channel_snapshot = std::chrono::steady_clock::now() -
+                                     std::chrono::seconds(1);
 
         hikquad::live::SyncConfig sync_config;
         sync_config.camera_count = source->cameraCount();
@@ -367,6 +374,35 @@ int main(int argc, char** argv) {
                         .count();
                 if (elapsed >= options.duration_s) {
                     break;
+                }
+            }
+
+            // Per-camera / global health (P2-C): poll the capture layer at 1 Hz.
+            const auto now_ns = std::chrono::steady_clock::now();
+            if (now_ns - last_channel_snapshot >= std::chrono::seconds(1)) {
+                last_channel_snapshot = now_ns;
+                std::vector<hikquad::live::capture::ChannelDiagnostics> channels;
+                if (hikquad::live::capture::snapshotCameraChannels(*source, &channels)) {
+                    std::vector<hikquad::live::CameraHealth> health;
+                    health.reserve(channels.size());
+                    for (const auto& channel : channels) {
+                        hikquad::live::CameraHealth camera;
+                        camera.index = channel.camera_index;
+                        camera.serial = channel.serial;
+                        camera.frames = channel.frames;
+                        camera.incomplete = channel.incomplete;
+                        camera.timeouts = channel.timeouts;
+                        camera.reconnects = channel.reconnects;
+                        camera.watchdog_reconnects = channel.watchdog_reconnects;
+                        camera.grab_errors = channel.grab_errors;
+                        camera.incomplete_run = channel.incomplete_run;
+                        camera.open = channel.open;
+                        camera.failed = channel.failed;
+                        camera.last_transport = channel.last_transport;
+                        camera.last_expected = channel.last_expected;
+                        health.push_back(std::move(camera));
+                    }
+                    stats.recordCameraHealth(health);
                 }
             }
 
@@ -474,6 +510,9 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(snap.camera_frames[2]),
                     static_cast<unsigned long long>(snap.camera_frames[3]),
                     static_cast<unsigned long long>(stitch_failures));
+        std::printf("[summary] health=%s health_reasons=%zu cameras=%zu\n",
+                    hikquad::live::healthStateName(snap.health), snap.health_reasons.size(),
+                    snap.cameras.size());
         printPercentiles("capture_age_ms", snap.capture_age_ms);
         printPercentiles("stitch_ms", snap.stitch_ms);
         printPercentiles("display_ms", snap.display_ms);

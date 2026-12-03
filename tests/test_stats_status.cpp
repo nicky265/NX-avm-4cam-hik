@@ -122,6 +122,9 @@ void run() {
     CHECK(status.body.find("\"skew_ms\":{") != std::string::npos);
     CHECK(status.body.find("\"camera_fps\":[") != std::string::npos);
     CHECK(status.body.find("\"alerts\":[") != std::string::npos);
+    CHECK(status.body.find("\"cameras\":[") != std::string::npos);
+    CHECK(status.body.find("\"health\":{\"state\":\"healthy\",\"reasons\":[")
+          != std::string::npos);
     CHECK(status.body.find("\"system\":{") != std::string::npos);
 
     const HttpResponse root = request(kPort, "/", "GET");

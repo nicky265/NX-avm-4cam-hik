@@ -20,7 +20,13 @@
 //   HIKQ_STATS_FPS_MIN=18              pipeline fps floor
 //   HIKQ_STATS_FPS_HOLD_S=5            sustained seconds below the floor
 //   HIKQ_STATS_CAM_FPS_MIN=18          per-camera fps floor (0 disables)
-//   HIKQ_STATS_CAM_FPS_WINDOW_S=5      per-camera fps averaging window
+//   HIKQ_STATS_CAM_FPS_WINDOW_S=5      per-camera fps/incomplete averaging window
+//   HIKQ_STATS_INCOMPLETE_PCT=1.0      incomplete frames ceiling (% of attempts)
+//   HIKQ_STATS_CAM_RECONNECT_MAX=3     reconnects in 60 s before degraded
+//   HIKQ_STATS_CAM_RECONNECT_STORM=9   reconnects in 60 s before storm
+//   HIKQ_STATS_RECONNECT_WINDOW_S=60   reconnect counting window
+//   HIKQ_STATS_OPEN_FALSE_S=2          camera open=false threshold
+//   HIKQ_STATS_TRUNC_HOLD_S=3          fixed-truncation hold threshold
 //   HIKQ_STATS_PAIR_FAIL_PCT=1.0       pair failure rate ceiling
 //   HIKQ_STATS_PAIR_HOLD_S=2           sustained seconds above the ceiling
 //   HIKQ_STATS_SKEW_P95_MS=20          skew p95 ceiling
@@ -59,6 +65,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <dirent.h>
 #include <filesystem>
 #include <fstream>
@@ -147,6 +154,12 @@ struct Thresholds {
     double fps_hold_s = 5.0;
     double camera_fps_min = 18.0;
     double camera_fps_window_s = 5.0;
+    double incomplete_pct = 1.0;
+    double camera_reconnect_max = 3.0;
+    double camera_reconnect_storm = 9.0;
+    double reconnect_window_s = 60.0;
+    double open_false_s = 2.0;
+    double trunc_hold_s = 3.0;
     double pair_fail_pct = 1.0;
     double pair_hold_s = 2.0;
     double skew_p95_ms = 20.0;
@@ -168,6 +181,15 @@ Thresholds loadThresholds() {
     t.camera_fps_min = std::max(0.0, envDouble("HIKQ_STATS_CAM_FPS_MIN", t.camera_fps_min));
     t.camera_fps_window_s =
         std::max(0.5, envDouble("HIKQ_STATS_CAM_FPS_WINDOW_S", t.camera_fps_window_s));
+    t.incomplete_pct = std::max(0.0, envDouble("HIKQ_STATS_INCOMPLETE_PCT", t.incomplete_pct));
+    t.camera_reconnect_max =
+        std::max(0.0, envDouble("HIKQ_STATS_CAM_RECONNECT_MAX", t.camera_reconnect_max));
+    t.camera_reconnect_storm =
+        std::max(0.0, envDouble("HIKQ_STATS_CAM_RECONNECT_STORM", t.camera_reconnect_storm));
+    t.reconnect_window_s =
+        std::max(5.0, envDouble("HIKQ_STATS_RECONNECT_WINDOW_S", t.reconnect_window_s));
+    t.open_false_s = std::max(0.0, envDouble("HIKQ_STATS_OPEN_FALSE_S", t.open_false_s));
+    t.trunc_hold_s = std::max(0.0, envDouble("HIKQ_STATS_TRUNC_HOLD_S", t.trunc_hold_s));
     t.pair_fail_pct = std::max(0.0, envDouble("HIKQ_STATS_PAIR_FAIL_PCT", t.pair_fail_pct));
     t.pair_hold_s = std::max(0.0, envDouble("HIKQ_STATS_PAIR_HOLD_S", t.pair_hold_s));
     t.skew_p95_ms = envDouble("HIKQ_STATS_SKEW_P95_MS", t.skew_p95_ms);
@@ -644,6 +666,65 @@ struct TimeRing {
     std::size_t count = 0;
 };
 
+// ---------------------------------------------------------------------------
+// Per-camera health tracking (P2-C). Samples arrive about once per second; the
+// trailing windows are evaluated without any per-frame locking or allocation.
+// ---------------------------------------------------------------------------
+struct HealthSample {
+    std::int64_t ns = 0;
+    std::uint64_t frames = 0;
+    std::uint64_t incomplete = 0;
+    std::uint64_t timeouts = 0;
+    std::uint64_t reconnects = 0;
+    std::uint64_t watchdog_reconnects = 0;
+    std::uint64_t grab_errors = 0;
+    std::uint64_t incomplete_run = 0;
+    std::uint64_t last_transport = 0;
+    std::uint64_t last_expected = 0;
+    bool open = false;
+    bool failed = false;
+};
+
+struct CameraTrack {
+    std::deque<HealthSample> samples;  ///< bounded by time (130 s) and count
+    CameraHealth latest;               ///< latest raw counters (derived fields recomputed)
+    std::int64_t last_complete_ns = 0;
+    std::int64_t open_false_since_ns = 0;
+    std::int64_t trunc_since_ns = 0;
+    std::uint64_t trunc_transport = 0;
+    std::uint64_t trunc_expected = 0;
+    std::uint64_t previous_frames = 0;
+    bool have_previous = false;
+};
+
+struct HealthView {
+    std::vector<CameraHealth> cameras;
+    HealthState state = HealthState::Healthy;
+    std::vector<std::string> reasons;
+};
+
+constexpr std::int64_t kHealthHistoryNs = 130'000'000'000ll;  // 130 s
+constexpr std::size_t kMaxHealthSamples = 160;
+
+std::uint64_t deltaU64(std::uint64_t now, std::uint64_t before) {
+    return now >= before ? now - before : 0;
+}
+
+// Last sample at or before `since_ns`; if the whole history is newer, the
+// oldest sample is returned so the caller sees the (short) real span.
+const HealthSample* healthBaseline(const std::deque<HealthSample>& samples,
+                                   std::int64_t since_ns) {
+    if (samples.empty()) {
+        return nullptr;
+    }
+    for (std::size_t i = samples.size(); i-- > 0;) {
+        if (samples[i].ns <= since_ns) {
+            return &samples[i];
+        }
+    }
+    return &samples.front();
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -690,6 +771,12 @@ struct Stats::Impl {
         TimeRing(2048), TimeRing(2048), TimeRing(2048), TimeRing(2048)};
     TimeRing display_drops{1024};
     std::int64_t last_frame_ns = 0;
+
+    // Per-camera capture health (P2-C). Written ~1 Hz by the app, read by
+    // /status, CSV and the watchdog; never on the per-frame path.
+    mutable std::mutex health_mutex;
+    std::array<CameraTrack, 4> camera_tracks;
+    HealthView health;
 
     // System telemetry cache (1 s TTL so /status polling stays cheap).
     mutable std::mutex system_mutex;
@@ -854,6 +941,10 @@ struct Stats::Impl {
         result.display_ms = percentiles(std::move(display));
         result.end_to_end_ms = percentiles(std::move(end_to_end));
         result.skew_ms = percentiles(std::move(skew));
+        const HealthView health_view = healthSnapshot();
+        result.cameras = health_view.cameras;
+        result.health = health_view.state;
+        result.health_reasons = health_view.reasons;
         return result;
     }
 
@@ -937,6 +1028,43 @@ struct Stats::Impl {
             out << std::fixed << std::setprecision(2) << data.camera_fps[i];
         }
         out << "]";
+        out << ",\"cameras\":[";
+        for (std::size_t i = 0; i < snap.cameras.size(); ++i) {
+            const CameraHealth& camera = snap.cameras[i];
+            if (i != 0) {
+                out << ",";
+            }
+            out << "{\"index\":" << camera.index << ",\"serial\":\""
+                << jsonEscape(camera.serial) << "\""
+                << ",\"frames\":" << camera.frames << ",\"fps\":" << std::fixed
+                << std::setprecision(2) << camera.fps << ",\"incomplete\":"
+                << camera.incomplete << ",\"timeouts\":" << camera.timeouts
+                << ",\"reconnects\":" << camera.reconnects
+                << ",\"watchdog_reconnects\":" << camera.watchdog_reconnects
+                << ",\"grab_errors\":" << camera.grab_errors
+                << ",\"incomplete_run\":" << camera.incomplete_run << ",\"open\":"
+                << (camera.open ? "true" : "false") << ",\"failed\":"
+                << (camera.failed ? "true" : "false")
+                << ",\"last_transport\":" << camera.last_transport
+                << ",\"last_expected\":" << camera.last_expected
+                << ",\"last_complete_age_ms\":";
+            if (camera.last_complete_age_ms < 0.0) {
+                out << "null";
+            } else {
+                out << std::fixed << std::setprecision(1) << camera.last_complete_age_ms;
+            }
+            out << "}";
+        }
+        out << "]";
+        out << ",\"health\":{\"state\":\"" << healthStateName(snap.health)
+            << "\",\"reasons\":[";
+        for (std::size_t i = 0; i < snap.health_reasons.size(); ++i) {
+            if (i != 0) {
+                out << ",";
+            }
+            out << "\"" << jsonEscape(snap.health_reasons[i]) << "\"";
+        }
+        out << "]}";
         out << ",\"display_drops_1s\":" << data.display_drops_1s;
         out << ",\"window\":" << snap.skew_ms.count;
         out << ",\"system\":{";
@@ -965,6 +1093,11 @@ struct Stats::Impl {
             << "\"fps_min\":" << limits.fps_min
             << ",\"fps_hold_s\":" << limits.fps_hold_s
             << ",\"camera_fps_min\":" << limits.camera_fps_min
+            << ",\"incomplete_pct\":" << limits.incomplete_pct
+            << ",\"cam_reconnect_max\":" << limits.camera_reconnect_max
+            << ",\"cam_reconnect_storm\":" << limits.camera_reconnect_storm
+            << ",\"open_false_s\":" << limits.open_false_s
+            << ",\"trunc_hold_s\":" << limits.trunc_hold_s
             << ",\"pair_fail_pct\":" << limits.pair_fail_pct
             << ",\"skew_p95_ms\":" << limits.skew_p95_ms
             << ",\"queue_max\":" << limits.queue_max
@@ -1029,6 +1162,241 @@ struct Stats::Impl {
         std::lock_guard<std::mutex> lock(mutex);
         ++camera_frames[static_cast<std::size_t>(camera)];
         camera_arrivals[static_cast<std::size_t>(camera)].push(now_ns);
+    }
+
+    // -- per-camera / global health (P2-C) ---------------------------------
+    void updateCameraTrack(int camera, const CameraHealth& input, std::int64_t ts_ns) {
+        CameraTrack& track = camera_tracks[static_cast<std::size_t>(camera)];
+        HealthSample sample;
+        sample.ns = ts_ns;
+        sample.frames = input.frames;
+        sample.incomplete = input.incomplete;
+        sample.timeouts = input.timeouts;
+        sample.reconnects = input.reconnects;
+        sample.watchdog_reconnects = input.watchdog_reconnects;
+        sample.grab_errors = input.grab_errors;
+        sample.incomplete_run = input.incomplete_run;
+        sample.last_transport = input.last_transport;
+        sample.last_expected = input.last_expected;
+        sample.open = input.open;
+        sample.failed = input.failed;
+
+        // Last time this camera published a frame (1 s sampling resolution).
+        if (input.frames > 0 &&
+            (!track.have_previous || input.frames > track.previous_frames)) {
+            track.last_complete_ns = ts_ns;
+        }
+        track.previous_frames = input.frames;
+        track.have_previous = true;
+        track.latest = input;
+
+        if (!input.open) {
+            if (track.open_false_since_ns == 0) {
+                track.open_false_since_ns = ts_ns;
+            }
+        } else {
+            track.open_false_since_ns = 0;
+        }
+
+        // Fixed truncation: the camera keeps reporting a truncated frame with
+        // the identical transport/expected byte pair. A changed pair restarts
+        // the hold timer (dir01 treats a new signature as a new truncation).
+        const bool truncated = input.incomplete_run > 0 && input.last_transport > 0 &&
+                               input.last_expected > 0;
+        if (!truncated) {
+            track.trunc_since_ns = 0;
+            track.trunc_transport = 0;
+            track.trunc_expected = 0;
+        } else if (track.trunc_since_ns == 0 ||
+                   track.trunc_transport != input.last_transport ||
+                   track.trunc_expected != input.last_expected) {
+            track.trunc_since_ns = ts_ns;
+            track.trunc_transport = input.last_transport;
+            track.trunc_expected = input.last_expected;
+        }
+
+        track.samples.push_back(sample);
+        while (!track.samples.empty() &&
+               (track.samples.size() > kMaxHealthSamples ||
+                (track.samples.size() > 2 &&
+                 track.samples[1].ns < ts_ns - kHealthHistoryNs))) {
+            track.samples.pop_front();
+        }
+    }
+
+    HealthView evaluateHealthLocked(std::int64_t now_ns) const {
+        HealthView view;
+        view.cameras.reserve(4);
+        int bad_cameras = 0;
+        double max_reconnect = 0.0;
+        double max_reconnect_span_s = 0.0;
+        const auto fps_window_ns =
+            static_cast<std::int64_t>(limits.camera_fps_window_s * 1.0e9);
+        const auto reconnect_window_ns =
+            static_cast<std::int64_t>(limits.reconnect_window_s * 1.0e9);
+
+        for (std::size_t camera = 0; camera < camera_tracks.size(); ++camera) {
+            const CameraTrack& track = camera_tracks[camera];
+            if (track.samples.empty()) {
+                continue;
+            }
+            const HealthSample& newest = track.samples.back();
+            CameraHealth out = track.latest;
+            out.index = static_cast<int>(camera);
+
+            const HealthSample* fps_base =
+                healthBaseline(track.samples, now_ns - fps_window_ns);
+            const double span_s =
+                fps_base != nullptr
+                    ? static_cast<double>(newest.ns - fps_base->ns) / 1.0e9
+                    : 0.0;
+            const std::uint64_t d_frames =
+                fps_base != nullptr ? deltaU64(newest.frames, fps_base->frames) : 0;
+            const std::uint64_t d_incomplete =
+                fps_base != nullptr ? deltaU64(newest.incomplete, fps_base->incomplete) : 0;
+            out.fps = span_s > 0.0 ? static_cast<double>(d_frames) / span_s : 0.0;
+            const std::uint64_t attempts = d_frames + d_incomplete;
+            const double incomplete_pct =
+                attempts > 0 ? 100.0 * static_cast<double>(d_incomplete) /
+                                   static_cast<double>(attempts)
+                             : 0.0;
+
+            const HealthSample* reconnect_base =
+                healthBaseline(track.samples, now_ns - reconnect_window_ns);
+            double reconnect_delta = 0.0;
+            double reconnect_span_s = 0.0;
+            if (reconnect_base != nullptr) {
+                const std::uint64_t r =
+                    deltaU64(newest.reconnects, reconnect_base->reconnects);
+                const std::uint64_t w = deltaU64(newest.watchdog_reconnects,
+                                                 reconnect_base->watchdog_reconnects);
+                reconnect_delta = static_cast<double>(std::max(r, w));
+                reconnect_span_s =
+                    static_cast<double>(newest.ns - reconnect_base->ns) / 1.0e9;
+            }
+            if (reconnect_delta > max_reconnect) {
+                max_reconnect = reconnect_delta;
+                max_reconnect_span_s = reconnect_span_s;
+            }
+
+            out.last_complete_age_ms =
+                track.last_complete_ns > 0
+                    ? static_cast<double>(now_ns - track.last_complete_ns) / 1.0e6
+                    : -1.0;
+            view.cameras.push_back(out);
+
+            std::vector<std::string> reasons;
+            if (limits.camera_fps_min > 0.0 && newest.frames > 0 && span_s >= 2.5 &&
+                out.fps < limits.camera_fps_min) {
+                std::ostringstream text;
+                text << "cam" << camera << " fps " << std::fixed << std::setprecision(2)
+                     << out.fps << " < " << limits.camera_fps_min << " ("
+                     << std::setprecision(1) << limits.camera_fps_window_s << "s window)";
+                reasons.push_back(text.str());
+            }
+            if (limits.camera_fps_min > 0.0 && newest.frames == 0 &&
+                span_s >= limits.camera_fps_window_s) {
+                const double silent_s =
+                    track.last_complete_ns > 0
+                        ? static_cast<double>(now_ns - track.last_complete_ns) / 1.0e9
+                        : static_cast<double>(now_ns - track.samples.front().ns) / 1.0e9;
+                std::ostringstream text;
+                text << "cam" << camera << " no frames for " << std::fixed
+                     << std::setprecision(1) << silent_s << "s";
+                reasons.push_back(text.str());
+            }
+            if (newest.failed) {
+                std::ostringstream text;
+                text << "cam" << camera << " failed=true";
+                reasons.push_back(text.str());
+            }
+            if (limits.incomplete_pct > 0.0 && span_s >= 4.0 && attempts >= 20 &&
+                incomplete_pct > limits.incomplete_pct) {
+                std::ostringstream text;
+                text << "cam" << camera << " incomplete " << std::fixed
+                     << std::setprecision(1) << incomplete_pct << "% of attempts > "
+                     << limits.incomplete_pct << "% (" << d_incomplete << "/" << attempts
+                     << " in " << std::setprecision(1) << span_s << "s)";
+                reasons.push_back(text.str());
+            }
+            if (limits.camera_reconnect_max > 0.0 &&
+                reconnect_delta > limits.camera_reconnect_max) {
+                std::ostringstream text;
+                text << "cam" << camera << " reconnects " << reconnect_delta << " in "
+                     << std::fixed << std::setprecision(1) << reconnect_span_s << "s > "
+                     << limits.camera_reconnect_max;
+                reasons.push_back(text.str());
+            }
+            const double open_false_s =
+                track.open_false_since_ns > 0
+                    ? static_cast<double>(now_ns - track.open_false_since_ns) / 1.0e9
+                    : 0.0;
+            if (open_false_s > limits.open_false_s) {
+                std::ostringstream text;
+                text << "cam" << camera << " open=false for " << std::fixed
+                     << std::setprecision(2) << open_false_s << "s > " << limits.open_false_s
+                     << "s";
+                reasons.push_back(text.str());
+            }
+            const double trunc_s =
+                track.trunc_since_ns > 0
+                    ? static_cast<double>(now_ns - track.trunc_since_ns) / 1.0e9
+                    : 0.0;
+            if (trunc_s >= limits.trunc_hold_s && track.trunc_transport > 0) {
+                std::ostringstream text;
+                text << "cam" << camera << " fixed truncation transport="
+                     << track.trunc_transport << " expected=" << track.trunc_expected
+                     << " for " << std::fixed << std::setprecision(1) << trunc_s << "s";
+                reasons.push_back(text.str());
+            }
+            if (!reasons.empty()) {
+                ++bad_cameras;
+                view.reasons.insert(view.reasons.end(), reasons.begin(), reasons.end());
+            }
+        }
+
+        if (bad_cameras >= 2) {
+            view.state = HealthState::Storm;
+            std::ostringstream text;
+            text << bad_cameras << " cameras have capture-health reasons";
+            view.reasons.push_back(text.str());
+        } else if (limits.camera_reconnect_storm > 0.0 &&
+                   max_reconnect > limits.camera_reconnect_storm) {
+            view.state = HealthState::Storm;
+            std::ostringstream text;
+            text << "reconnect storm: " << max_reconnect << " in " << std::fixed
+                 << std::setprecision(1) << max_reconnect_span_s << "s > "
+                 << limits.camera_reconnect_storm;
+            view.reasons.push_back(text.str());
+        } else if (bad_cameras == 1) {
+            view.state = HealthState::Degraded;
+        }
+        return view;
+    }
+
+    HealthView healthSnapshot() const {
+        std::lock_guard<std::mutex> lock(health_mutex);
+        return health;
+    }
+
+    void recordCameraHealth(const CameraHealth& sample, std::int64_t monotonic_ns) {
+        recordCameraHealth(std::vector<CameraHealth>{sample}, monotonic_ns);
+    }
+
+    void recordCameraHealth(const std::vector<CameraHealth>& samples,
+                            std::int64_t monotonic_ns) {
+        if (!config.enabled || samples.empty()) {
+            return;
+        }
+        const std::int64_t ts_ns = monotonic_ns != 0 ? monotonic_ns : steadyNowNs();
+        std::lock_guard<std::mutex> lock(health_mutex);
+        for (const CameraHealth& sample : samples) {
+            if (sample.index < 0 || sample.index >= 4) {
+                continue;
+            }
+            updateCameraTrack(sample.index, sample, ts_ns);
+        }
+        health = evaluateHealthLocked(ts_ns);
     }
 
     // -- watchdog ----------------------------------------------------------
@@ -1211,6 +1579,28 @@ struct Stats::Impl {
             candidates.push_back({"temp_high", message.str()});
         }
 
+        // 8) Per-camera / global capture health (P2-C). The state itself is
+        //    recomputed from the ~1 Hz camera samples; the watchdog mirrors a
+        //    non-healthy state into alerts so it is rate-limited and visible in
+        //    /status alerts[] (and in the app's [watchdog] log line).
+        {
+            const HealthView health_view = healthSnapshot();
+            if (!in_grace && health_view.state != HealthState::Healthy) {
+                const char* key = health_view.state == HealthState::Storm
+                                      ? "health_storm"
+                                      : "health_degraded";
+                std::ostringstream message;
+                message << healthStateName(health_view.state) << " camera health: ";
+                for (std::size_t i = 0; i < health_view.reasons.size(); ++i) {
+                    if (i != 0) {
+                        message << "; ";
+                    }
+                    message << health_view.reasons[i];
+                }
+                candidates.push_back({key, message.str()});
+            }
+        }
+
         // Publish the active set.
         {
             std::vector<std::string> keys;
@@ -1307,6 +1697,13 @@ struct Stats::Impl {
         const StatsSnapshot snap = makeSnapshot();
         const Gathered data = gather();
         const SystemInfo sys = systemInfo();
+        std::array<const CameraHealth*, 4> by_camera{};
+        for (const CameraHealth& camera : snap.cameras) {
+            if (camera.index >= 0 && camera.index < 4) {
+                by_camera[static_cast<std::size_t>(camera.index)] = &camera;
+            }
+        }
+        const auto countCell = [](std::uint64_t value) { return std::to_string(value); };
         std::ostringstream row;
         row << localTimestamp(true) << ',' << csvCell(snap.elapsed_s, 3) << ','
             << csvCell(snap.fps, 3) << ',' << snap.frames << ',' << snap.pairs_ok << ','
@@ -1319,7 +1716,24 @@ struct Stats::Impl {
             << snap.camera_frames[1] << ',' << snap.camera_frames[2] << ','
             << snap.camera_frames[3] << ',' << data.display_drops_1s << ','
             << csvCell(sys.cpu_temp_c, 2) << ',' << csvCell(sys.gpu_temp_c, 2) << ','
-            << csvCell(sys.gpu_load_pct, 1) << '\n';
+            << csvCell(sys.gpu_load_pct, 1);
+        // Appended P2-C columns: old 25 columns above keep their exact order.
+        for (int camera = 0; camera < 4; ++camera) {
+            const CameraHealth* health = by_camera[static_cast<std::size_t>(camera)];
+            row << ',';
+            if (health == nullptr) {
+                // Six empty cells: one separator above + five more commas.
+                row << ",,,,,";
+                continue;
+            }
+            row << csvCell(health->fps, 2) << ',' << countCell(health->incomplete) << ','
+                << countCell(health->timeouts) << ',' << countCell(health->reconnects) << ','
+                << (health->open ? '1' : '0') << ',';
+            if (health->last_complete_age_ms >= 0.0) {
+                row << csvCell(health->last_complete_age_ms, 1);
+            }
+        }
+        row << ',' << healthStateName(snap.health) << '\n';
 
         std::lock_guard<std::mutex> lock(csv_mutex);
         if (!csv.is_open()) {
@@ -1394,7 +1808,13 @@ struct Stats::Impl {
         return "timestamp,elapsed_s,fps,frames,pairs_ok,pairs_failed,timeouts,dropped,"
                "source_dropped,skew_p50_ms,skew_p95_ms,stitch_p50_ms,stitch_p95_ms,"
                "display_p50_ms,display_p95_ms,e2e_p50_ms,e2e_p95_ms,cam_frames_0,cam_frames_1,"
-               "cam_frames_2,cam_frames_3,queue,cpu_temp_c,gpu_temp_c,gpu_load_pct\n";
+               "cam_frames_2,cam_frames_3,queue,cpu_temp_c,gpu_temp_c,gpu_load_pct,"
+               "cam0_fps,cam0_incomplete,cam0_timeouts,cam0_reconnects,cam0_open,"
+               "cam0_last_complete_age_ms,cam1_fps,cam1_incomplete,cam1_timeouts,"
+               "cam1_reconnects,cam1_open,cam1_last_complete_age_ms,cam2_fps,"
+               "cam2_incomplete,cam2_timeouts,cam2_reconnects,cam2_open,"
+               "cam2_last_complete_age_ms,cam3_fps,cam3_incomplete,cam3_timeouts,"
+               "cam3_reconnects,cam3_open,cam3_last_complete_age_ms,health_state\n";
     }
 
     void writeHeaderLocked() { csv << header(); }
@@ -1443,6 +1863,21 @@ void Stats::recordCameraFrame(int camera) {
         return;
     }
     impl_->cameraFrame(camera);
+}
+
+void Stats::recordCameraHealth(const CameraHealth& health, std::int64_t monotonic_ns) {
+    if (!impl_) {
+        return;
+    }
+    impl_->recordCameraHealth(health, monotonic_ns);
+}
+
+void Stats::recordCameraHealth(const std::vector<CameraHealth>& health,
+                               std::int64_t monotonic_ns) {
+    if (!impl_) {
+        return;
+    }
+    impl_->recordCameraHealth(health, monotonic_ns);
 }
 
 StatsSnapshot Stats::snapshot() const {

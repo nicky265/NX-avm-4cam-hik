@@ -97,8 +97,14 @@ void run() {
             "timestamp,elapsed_s,fps,frames,pairs_ok,pairs_failed,timeouts,dropped,"
             "source_dropped,skew_p50_ms,skew_p95_ms,stitch_p50_ms,stitch_p95_ms,"
             "display_p50_ms,display_p95_ms,e2e_p50_ms,e2e_p95_ms,cam_frames_0,cam_frames_1,"
-            "cam_frames_2,cam_frames_3,queue,cpu_temp_c,gpu_temp_c,gpu_load_pct";
-        CHECK_MSG(rows[0].size() == 25, "header columns");
+            "cam_frames_2,cam_frames_3,queue,cpu_temp_c,gpu_temp_c,gpu_load_pct,"
+            "cam0_fps,cam0_incomplete,cam0_timeouts,cam0_reconnects,cam0_open,"
+            "cam0_last_complete_age_ms,cam1_fps,cam1_incomplete,cam1_timeouts,"
+            "cam1_reconnects,cam1_open,cam1_last_complete_age_ms,cam2_fps,"
+            "cam2_incomplete,cam2_timeouts,cam2_reconnects,cam2_open,"
+            "cam2_last_complete_age_ms,cam3_fps,cam3_incomplete,cam3_timeouts,"
+            "cam3_reconnects,cam3_open,cam3_last_complete_age_ms,health_state";
+        CHECK_MSG(rows[0].size() == 50, "header columns");
         std::string header;
         for (std::size_t i = 0; i < rows[0].size(); ++i) {
             if (i != 0) {
@@ -108,7 +114,7 @@ void run() {
         }
         CHECK_MSG(header == expectedHeader, header);
         for (std::size_t i = 1; i < rows.size(); ++i) {
-            CHECK_MSG(rows[i].size() == 25, "row columns at " + std::to_string(i));
+            CHECK_MSG(rows[i].size() == 50, "row columns at " + std::to_string(i));
         }
         // Consecutive elapsed_s values must be ~1 s apart (continuity, no gaps).
         for (std::size_t i = 2; i < rows.size(); ++i) {

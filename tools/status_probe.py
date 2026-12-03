@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""dir07 status probe: poll a running hik_quad_live /status endpoint.
+"""dir07/09 status probe: poll a running hik_quad_live /status endpoint.
 
 Validates the frozen JSON contract (field presence/types), prints one line per
 poll with fps / latency percentiles / skew / camera fps / temperatures / alerts,
-and can dump raw JSON or CSV. Exit code is non-zero on HTTP or schema errors.
+plus the optional dir09 per-camera health block, and can dump raw JSON or CSV.
+Exit code is non-zero on HTTP or schema errors.
 
 Examples:
   python3 tools/status_probe.py --port 8081
@@ -50,6 +51,8 @@ CSV_COLUMNS = [
     "gpu_temp_c",
     "gpu_load_pct",
     "alerts",
+    "health_state",
+    "health_reasons",
 ]
 
 TOP_LEVEL_TYPES = {
@@ -110,6 +113,31 @@ def validate(payload: dict) -> list[str]:
     watchdog = payload.get("watchdog")
     if isinstance(watchdog, dict) and not isinstance(watchdog.get("thresholds"), dict):
         problems.append("watchdog.thresholds missing")
+    # dir09 health fields are optional so older binaries stay valid.
+    cameras = payload.get("cameras")
+    if cameras is not None:
+        if not isinstance(cameras, list) or len(cameras) > 4:
+            problems.append("cameras must be a list of at most 4 entries")
+        else:
+            for position, camera in enumerate(cameras):
+                if not isinstance(camera, dict):
+                    problems.append(f"cameras[{position}] not an object")
+                    continue
+                if not isinstance(camera.get("index"), int):
+                    problems.append(f"cameras[{position}].index not an int")
+                if not isinstance(camera.get("fps"), (int, float)):
+                    problems.append(f"cameras[{position}].fps not numeric")
+                if not isinstance(camera.get("open"), bool):
+                    problems.append(f"cameras[{position}].open not a bool")
+    health = payload.get("health")
+    if health is not None:
+        if not isinstance(health, dict):
+            problems.append("health not an object")
+        else:
+            if health.get("state") not in ("healthy", "degraded", "storm"):
+                problems.append(f"health.state invalid: {health.get('state')!r}")
+            if not isinstance(health.get("reasons"), list):
+                problems.append("health.reasons not a list")
     return problems
 
 
@@ -124,6 +152,14 @@ def row(payload: dict) -> dict:
         return payload.get(section, {}).get(key)
 
     cam = payload.get("camera_fps", [0, 0, 0, 0])
+    cameras = payload.get("cameras")
+    health = payload.get("health") if isinstance(payload.get("health"), dict) else {}
+    health_state = health.get("state", "unknown")
+    health_reasons = ";".join(health.get("reasons", []))
+    if isinstance(cameras, list) and cameras:
+        # Prefer the detailed per-camera block when the binary provides it.
+        cam = [camera.get("fps") for camera in cameras if isinstance(camera, dict)]
+        cam += [None] * (4 - len(cam))
     system = payload.get("system", {})
     return {
         "time": time.strftime("%H:%M:%S"),
@@ -153,6 +189,8 @@ def row(payload: dict) -> dict:
         "gpu_temp_c": number(system.get("gpu_temp_c"), 1),
         "gpu_load_pct": number(system.get("gpu_load_pct"), 1),
         "alerts": ";".join(payload.get("alerts", [])),
+        "health_state": health_state,
+        "health_reasons": health_reasons,
     }
 
 
@@ -213,8 +251,13 @@ def main() -> int:
                         f"e2e={data['e2e_p50_ms']}/{data['e2e_p95_ms']}ms "
                         f"cam={data['cam0_fps']}/{data['cam1_fps']}/{data['cam2_fps']}/{data['cam3_fps']} "
                         f"temp={data['cpu_temp_c']}/{data['gpu_temp_c']}C gpu={data['gpu_load_pct']}% "
-                        f"alerts=[{data['alerts']}]"
+                        f"health={data['health_state']} alerts=[{data['alerts']}]"
                     )
+                    if data["health_state"] != "healthy":
+                        print(
+                            f"{data['time']} health_reasons={data['health_reasons']}",
+                            file=sys.stderr,
+                        )
                 if csv_file is not None:
                     csv_file.write(",".join(str(data[column]) for column in CSV_COLUMNS) + "\n")
                     csv_file.flush()
