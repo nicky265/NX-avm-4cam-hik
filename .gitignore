@@ -1,6 +1,3 @@
-build/
+build*/
 data/
-output/
-.vscode/
-.idea/
 *.log

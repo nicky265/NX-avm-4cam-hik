@@ -16,11 +16,22 @@ else()
   set(_hik_arch "32")
 endif()
 
+# The MVS SDK uses lib/64 on x86_64 but lib/aarch64 on Jetson/aarch64.
+# Allow an explicit override for unusual SDK layouts.
+if(NOT DEFINED HIK_SDK_LIB_SUBDIR)
+  if(WIN32)
+    set(HIK_SDK_LIB_SUBDIR "lib")
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(HIK_SDK_LIB_SUBDIR "lib/aarch64")
+  else()
+    set(HIK_SDK_LIB_SUBDIR "lib/${_hik_arch}")
+  endif()
+endif()
+set(HIK_SDK_LIB_SUBDIR "${HIK_SDK_LIB_SUBDIR}" CACHE STRING "MVS SDK library subdirectory")
+
 if(WIN32)
-  set(_hik_lib_subdir "lib")
   set(_hik_lib_name "MvCameraControl")
 else()
-  set(_hik_lib_subdir "lib/${_hik_arch}")
   set(_hik_lib_name "MvCameraControl")
 endif()
 
@@ -37,7 +48,7 @@ endif()
 find_library(
   HIK_SDK_LIBRARY
   NAMES ${_hik_lib_name}
-  HINTS "${HIK_SDK_ROOT}/${_hik_lib_subdir}"
+  HINTS "${HIK_SDK_ROOT}/${HIK_SDK_LIB_SUBDIR}"
   NO_DEFAULT_PATH
 )
 if(NOT HIK_SDK_LIBRARY)
@@ -52,7 +63,7 @@ endif()
 if(NOT HIK_SDK_LIBRARY)
   message(FATAL_ERROR
     "libMvCameraControl was not found under ${HIK_SDK_ROOT}. Expected "
-    "${HIK_SDK_ROOT}/${_hik_lib_subdir}.")
+    "${HIK_SDK_ROOT}/${HIK_SDK_LIB_SUBDIR}.")
 endif()
 
 get_filename_component(HIK_SDK_LIB_DIR "${HIK_SDK_LIBRARY}" DIRECTORY)

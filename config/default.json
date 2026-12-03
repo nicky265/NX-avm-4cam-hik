@@ -41,10 +41,10 @@
     "keep_raw": false
   },
   "cameras": [
-    { "role": "cam1", "serial": "DB1505189" },
-    { "role": "cam2", "serial": "DB1505182" },
-    { "role": "cam3", "serial": "DB1505181" },
-    { "role": "cam4", "serial": "DB1505196" }
+    { "role": "cam0", "serial": "DB3391027" },
+    { "role": "cam1", "serial": "DB3391030" },
+    { "role": "cam2", "serial": "DB3391045" },
+    { "role": "cam3", "serial": "DB3391073" }
   ],
   "calibration": {
     "pattern_cols": 8,
