@@ -32,23 +32,39 @@ P1 完成、接口冻结后 P2 才启动；P2 全部交付后 P3 才启动。Lea
   `include/hikquad/live/*.hpp`、`src/live/*`（stub）、`tests/*`、`config/live.json`、`docs/ARCHITECTURE.md`。
   P1 结束后接口头文件由 Lead 冻结。
 - **dir01 采集同步**：`include/hikquad/live/capture*.hpp`、`sync*.hpp`；`src/live/capture*.cpp`、`sync*.cpp`；
-  `src/camera.cpp`、`src/camera_array.cpp`（采集/时间戳/生命周期相关）；`tools/capture_bench.cpp`；
-  `tests/capture_*`；`docs/DESIGN_01_CAPTURE_SYNC.md`。
-- **dir02 数据处理拼接**：`include/hikquad/live/stitch*.hpp`（CPU 部分）；`src/live/stitch_cpu*.cpp`；
+  `src/camera.cpp`、`src/camera_array.cpp`、`include/hikquad/camera.hpp`（采集/时间戳/生命周期相关；新增 raw grab
+  必须保持旧 `grab()` 行为不变）；`tools/capture_bench.cpp`；`tests/capture_*`；`docs/DESIGN_01_CAPTURE_SYNC.md`。
+- **dir02 数据处理拼接**：`include/hikquad/live/stitch*.hpp`（CPU 部分，尽量不改冻结签名）；`src/live/stitch_cpu*.cpp`；
   `src/lut.cpp`、`src/stitcher.cpp`（保持旧 API 兼容）；`tools/bench_stitch.cpp`；`tests/stitch_*`；
   `docs/DESIGN_02_STITCH.md`。
-- **dir03 GPU**：`include/hikquad/live/stitch_gpu.hpp`；`src/live/gpu/*.cu|.cpp`；`cmake/Cuda.cmake`；
+- **dir03 GPU**：`include/hikquad/live/stitch_gpu.hpp`（不改签名）；`src/live/gpu/*.cu|.cpp`；`cmake/Cuda.cmake`；
   `tools/bench_gpu.cpp`；`tests/gpu_*`；`docs/DESIGN_03_GPU.md`。**不改** CPU 实现与 `lut.cpp`。
 - **dir04 展示编码**：`include/hikquad/live/display*.hpp`；`src/live/display*.cpp`；`tools/web/*`；
-  `scripts/web_*`；`tests/display_*`；`docs/DESIGN_04_DISPLAY.md`。**不改** `apps/hik_quad_live.cpp`（需要接线时找 Lead/architect）。
-- **dir05 USB 系统**：`scripts/*.sh`（相机录制脚本除外，见 Lead）、`config/live.json` 的 `usb` 段、
-  `docs/USB_SYSTEM.md`、`tools/usb_probe.cpp`、`tests/usb_*`。**不改** `src/camera*.cpp`（参数经配置下发；确需改先报 Lead）。
+  `scripts/web_*`；`tools/display_probe.py`；`tests/display_*`；`docs/DESIGN_04_DISPLAY.md`。
+  **不改** `apps/hik_quad_live.cpp`（需要接线时找 Lead）。
+- **dir05 USB 系统**：`scripts/usb_*.sh`、`scripts/tune_usb.sh`、`docs/USB_SYSTEM.md`、`tools/usb_probe.cpp`、
+  `tests/usb_*`；**不改** `config/live.json`（USB 参数建议写进 `docs/USB_SYSTEM.md`，由 Lead 合并）、
+  **不改** `src/camera*.cpp`。
 - **dir07 可观测性**：`include/hikquad/live/stats.hpp`；`src/live/stats*.cpp`；`tools/status_*`；
-  `tests/stats_*`；`docs/DESIGN_07_OBSERVABILITY.md`。
+  `tests/stats_*`；`docs/DESIGN_07_OBSERVABILITY.md`；**例外**：可改 `apps/hik_quad_live.cpp` 中
+  stats/status/watchdog 接线（只加/改这几处，不动 CLI、source、stitch、display 逻辑），改前在
+  `docs/DESIGN_07_OBSERVABILITY.md` 记录。
 - **integrator（P3）**：可改任意文件，但必须记录到 `docs/RESULTS.md` 的变更清单；不重写方向实现，只做集成修复。
 
 公共文件（`CMakeLists.txt`、`cmake/*`、`config/live.json` 非 usb 段、`apps/hik_quad_live.cpp`）默认由 architect 持有；
 P2 期间需要改动时，向 Lead 提出**精确补丁/接口需求**，由 Lead 或 owner 落地。
+
+**P1 完成后的冻结规则（2026-12-03 18:20 生效）**
+- `include/hikquad/live/*.hpp`、`docs/ARCHITECTURE.md`、`CMakeLists.txt`、`cmake/Cuda.cmake`（除 dir03 外）冻结；
+  签名/结构体变更必须先报 Lead，由 Lead 决定是否放宽。
+- `config/live.json` 冻结（dir05 也不改）；各方向要不同参数就新建 `config/live-<dir>.json`（只写自己文件）。
+  P3 由 Lead/integrator 合并最佳参数。
+- `apps/hik_quad_live.cpp` 只有 dir07 可按上条例外修改 stats/status/watchdog 接线；dir04 的 MJPEG/WebRTC
+  通过已有的 `createDisplaySink`/`--display` 接线即可，不需要改 app。
+- 新增 `.cpp/.cu` 由 `src/live/CMakeLists.txt`、`src/live/gpu/CMakeLists.txt`、`tools/CMakeLists.txt`、
+  `tests/CMakeLists.txt` 的 glob 自动收集，不需要改顶层 CMake。
+- 已知 P1 基线：fullres replay + CPU 5.4–5.9fps（stitch 85–92ms），live1440 采集+同步 20fps（e2e 0.015ms），
+  sync1440 配对 40/40、skew p50 4.17 / p95 5.01ms；6/6 CTest 通过（CPU-only 构建亦 6/6）。
 
 ## 4. 冻结接口（P1 由 architect 细化签名，之后变更须 Lead 批准）
 
@@ -123,6 +139,10 @@ FrameSource(相机 or replay) --raw Frame--> SyncSelector --SyncedSet--> StitchE
 - `hik_quad_capture --serial` 会重建相机配置丢掉 defaults 的 width/exposure 等（已知小 bug，dir01 可顺手修）。
 - `apps/hik_quad_stitch` 对 120 帧 3072 视频 CPU 拼接耗时 24.34s（约 203ms/帧，含解码/编码），
   只能作粗糙基线；正式数字由 `tools/bench_stitch` / `bench_gpu` 产出。
+- Lead 实测 2026-12-03 18:0x，`hik_quad_stitch` 图片模式（4×3072×2048 BGR 输入，2048×512 输出）
+  `stitchFrames` **117.6–124.4 ms/帧**；LUT 有效像素 49.1–49.5%；四路 weight 每像素和
+  精确为 1.000000（|sum-1|>1e-4 的像素为 0）；cam0 有效 bbox x[240,1817]，cam1–3 全宽。
+  dir02 以此为基线，目标去掉逐像素除法/每帧分配后显著下降。
 - OpenCV 4.8 系统库、CUDA 13.2（cc 8.7, 4 SM）、GStreamer 1.24.2（webrtcbin/nvv4l2h264enc/nvvidconv/
   rtph264pay/appsrc/appsink/x264enc）、无 gst-rtsp-server 开发包、无 aiohttp/websockets、
   Node v24。无 DISPLAY/Wayland。

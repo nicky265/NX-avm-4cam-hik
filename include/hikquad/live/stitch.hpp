@@ -1,0 +1,75 @@
+// Frozen interface: stitching engines.
+//
+// Input is always a synchronized group of native frames (Bayer raw for the
+// cameras); demosaic/remap/blend happen inside the engine. Output is written to
+// a caller-provided cv::Mat that is reused every frame: engines must not
+// allocate or clone the output in steady state.
+//
+// P2 extension owners:
+//   - CPU demosaic/remap/blend, LUT v2, ROI: dir02 (src/live/stitch_cpu.cpp)
+//   - CUDA engine: dir03 (src/live/gpu/*.cu, src/live/gpu/stitch_gpu_stub.cpp)
+#pragma once
+
+#include <memory>
+#include <string>
+
+#include <opencv2/core.hpp>
+
+#include "hikquad/live/frame.hpp"
+
+namespace hikquad::live {
+
+struct StitchConfig {
+    int camera_count = 4;
+    /// Sensor geometry the calibration/LUT were built for. 0 = infer from the
+    /// per-camera intrinsics during configure().
+    int source_width = 0;
+    int source_height = 0;
+    int out_width = 2048;
+    int out_height = 512;
+    /// Directory containing camera_0...camera_N/{intrinsics.yml,lut.bin,weight.bin}
+    std::string calibration_dir;
+    /// Empty -> use calibration_dir for lut.bin/weight.bin.
+    std::string lut_dir;
+    /// LUT v2 flag consumed by dir02; P1 ignores it (v1 weights are used as-is).
+    bool require_normalized_weights = false;
+};
+
+class StitchEngine {
+public:
+    virtual ~StitchEngine() = default;
+
+    virtual std::string name() const = 0;
+    virtual bool available() const = 0;
+
+    /// Load calibration/LUT/weights and preallocate internal buffers.
+    /// Never throws on bad input: returns false and fills `error`.
+    virtual bool configure(const StitchConfig& config, std::string* error) = 0;
+
+    /// Stitch one synced group into `out_bgr` (CV_8UC3, out_width x out_height).
+    /// `out_bgr` is preallocated by the caller and reused; an empty Mat may be
+    /// allocated once. Never throws on data errors.
+    virtual bool stitch(const SyncedSet& set, cv::Mat& out_bgr, std::string* error) = 0;
+};
+
+/// CPU engine (P1: exact port of hikquad::stitchFrames with reusable buffers).
+class CpuStitchEngine final : public StitchEngine {
+public:
+    CpuStitchEngine();
+    ~CpuStitchEngine() override;
+    CpuStitchEngine(const CpuStitchEngine&) = delete;
+    CpuStitchEngine& operator=(const CpuStitchEngine&) = delete;
+
+    std::string name() const override;
+    bool available() const override;
+    bool configure(const StitchConfig& config, std::string* error) override;
+    bool stitch(const SyncedSet& set, cv::Mat& out_bgr, std::string* error) override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+std::unique_ptr<StitchEngine> createCpuStitchEngine();
+
+}  // namespace hikquad::live

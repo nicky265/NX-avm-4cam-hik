@@ -1,0 +1,57 @@
+{
+  "source": "camera",
+  "camera_count": 4,
+  "calibration_dir": "../Calibration/2026-12-3_1",
+  "lut_dir": "",
+  "stitch": {
+    "backend": "cpu",
+    "out_width": 2048,
+    "out_height": 512
+  },
+  "camera": {
+    "count": 4,
+    "serials": ["DB3391027", "DB3391030", "DB3391045", "DB3391073"],
+    "width": 3072,
+    "height": 2048,
+    "fps": 20.0,
+    "device_tick_hz": 1000000000.0,
+    "pixel_format": "BayerRG8",
+    "adc_bits": "Bits_12",
+    "exposure_us": 15000.0,
+    "gain_db": 10.0,
+    "software_trigger": false,
+    "device_order": "usb_port",
+    "image_node_num": 8,
+    "usb_transfer_ways": 8,
+    "usb_transfer_size": 1048576,
+    "grab_timeout_ms": 3000,
+    "grab_strategy": "OldestFirst"
+  },
+  "replay": {
+    "dir": "data/replay/live1440",
+    "mode": "auto",
+    "loop": true,
+    "realtime": true,
+    "fps": 20.0,
+    "device_tick_hz": 1000000000.0
+  },
+  "gpu": {
+    "enabled": true,
+    "device_id": 0,
+    "use_pinned_host": true,
+    "streams": 1
+  },
+  "display": {
+    "backend": "none",
+    "out_path": "output/live.mp4",
+    "jpeg_quality": 80,
+    "port": 8080,
+    "bitrate_bps": 6000000
+  },
+  "stats": {
+    "enabled": true,
+    "window": 300,
+    "csv_path": "",
+    "status_port": 0
+  }
+}

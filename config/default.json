@@ -21,8 +21,8 @@
     "grab_strategy": "OldestFirst"
   },
   "defaults": {
-    "width": 1440,
-    "height": 1080,
+    "width": 3072,
+    "height": 2048,
     "pixel_format": "BayerRG8",
     "adc_bit_depth": "Bits_12",
     "binning": 1,
