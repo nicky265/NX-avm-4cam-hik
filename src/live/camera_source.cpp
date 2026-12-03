@@ -47,7 +47,6 @@ constexpr std::size_t kRingDepth = 4;
 constexpr std::size_t kPoolSlots = kRingDepth + 2;
 /// Live capture grab timeout: short enough that a stalled camera does not block
 /// its thread for seconds, long enough for 3072x2048@20 (50 ms period + jitter).
-constexpr int kGrabTimeoutMs = 150;
 /// Consecutive grab timeouts before the channel is considered disconnected.
 constexpr int kTimeoutReconnectThreshold = 100;
 
@@ -101,6 +100,8 @@ hikquad::CameraConfig makeCameraConfig(const CameraLiveConfig& live, int index,
     config.serial = serial;
     config.width = live.width;
     config.height = live.height;
+    config.offset_x = live.offset_x;
+    config.offset_y = live.offset_y;
     config.pixel_format = live.pixel_format.empty() ? "BayerRG8" : live.pixel_format;
     config.adc_bit_depth = live.adc_bits;
     config.keep_raw = false;  // the live path uses grabRaw(), no BGR conversion
@@ -115,12 +116,17 @@ hikquad::CameraConfig makeCameraConfig(const CameraLiveConfig& live, int index,
     config.trigger_source = "Software";
     config.trigger_activation = "RisingEdge";
     config.trigger_delay_us = live.software_trigger ? triggerDelayForCamera(index) : 0.0;
-    config.image_node_num = 2;  // P2: 2 is enough with LatestImagesOnly
-    config.grab_strategy = "LatestImagesOnly";
-    config.grab_timeout_ms = kGrabTimeoutMs;
+    config.image_node_num = live.image_node_num;
+    config.grab_strategy = live.grab_strategy;
+    config.grab_timeout_ms = live.grab_timeout_ms;
     config.incomplete_frame_retries = 0;  // never block the capture thread
     config.usb_transfer_ways = live.usb_transfer_ways;
     config.usb_transfer_size = live.usb_transfer_size;
+    HIKQUAD_LOG(Info) << "live camera cfg cam" << index << ": node=" << config.image_node_num
+                      << " strategy=" << config.grab_strategy
+                      << " timeout_ms=" << config.grab_timeout_ms
+                      << " ways=" << config.usb_transfer_ways
+                      << " transfer=" << config.usb_transfer_size;
     return config;
 }
 
@@ -276,8 +282,7 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
         }
     }
 
-    void openChannel(Channel& channel) {
-        channel.camera.open(channel.camera_config);
+    void startChannel(Channel& channel) {
         channel.camera.start();
         channel.tick_hz = channel.camera.deviceTickFrequency();
         channel.mapper.reset(channel.tick_hz);
@@ -292,6 +297,15 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
         HIKQUAD_LOG(Info) << "capture thread cam" << channel.index << " (" << channel.serial
                           << ") opened; device tick hz=" << channel.tick_hz
                           << (channel.tick_hz > 0.0 ? " (SDK)" : " (regression fallback)");
+    }
+
+    void openChannel(Channel& channel, bool start_now = true) {
+        channel.camera.open(channel.camera_config);
+        channel.open = true;
+        if (!start_now) {
+            return;
+        }
+        startChannel(channel);
     }
 
     void closeChannel(Channel& channel) {
@@ -362,7 +376,7 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
 
                 hikquad::Frame legacy;
                 const RawGrabStatus status =
-                    channel.camera.grabRaw(legacy, slot->image, kGrabTimeoutMs);
+                    channel.camera.grabRaw(legacy, slot->image, channel.camera_config.grab_timeout_ms);
                 const std::int64_t host_rx_ns = monotonicNowNs();
 
                 if (status == RawGrabStatus::Incomplete) {
@@ -395,7 +409,8 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
                     }
                     if (consecutive_timeouts % 20 == 1) {
                         HIKQUAD_LOG(Warn) << "cam" << channel.index << " grab timeout ("
-                                          << consecutive_timeouts << " consecutive, 150 ms each)";
+                                          << consecutive_timeouts << " consecutive, "
+                                          << channel.camera_config.grab_timeout_ms << " ms each)";
                     }
                     const capture::WatchdogDecision idle =
                         channel.watchdog.onIdle(host_rx_ns);
@@ -406,7 +421,7 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
                     }
                     if (consecutive_timeouts >= kTimeoutReconnectThreshold) {
                         throw std::runtime_error("device stopped delivering frames (no data for " +
-                                                 std::to_string(consecutive_timeouts * kGrabTimeoutMs /
+                                                 std::to_string(consecutive_timeouts * channel.camera_config.grab_timeout_ms /
                                                                 1000) +
                                                  " s)");
                     }
@@ -644,7 +659,7 @@ void CameraFrameSource::start(const FrameSourceConfig& config) {
         // Open every camera up front so configuration errors surface from
         // start() (the app expects a clear failure, not a silent dead stream).
         for (auto& channel : impl_->channels) {
-            impl_->openChannel(*channel);
+            impl_->openChannel(*channel, /*start_now=*/false);
         }
 
         const CameraSettings settings = impl_->channels.front()->camera.settings();
@@ -667,6 +682,9 @@ void CameraFrameSource::start(const FrameSourceConfig& config) {
                        std::to_string(impl_->size.height) + " @ " +
                        std::to_string(impl_->config.fps) + " fps" +
                        (impl_->config.software_trigger ? ", software-trigger" : ", free-run") + ")";
+        for (auto& channel : impl_->channels) {
+            impl_->startChannel(*channel);
+        }
         for (auto& channel : impl_->channels) {
             channel->thread = std::thread([impl = impl_.get(), channel = channel.get()] {
                 impl->runChannel(*channel);

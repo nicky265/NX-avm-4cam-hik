@@ -26,6 +26,8 @@ struct CameraLiveConfig {
     std::vector<std::string> serials;  // empty -> USB port order
     int width = 3072;
     int height = 2048;
+    int offset_x = 0;
+    int offset_y = 0;
     double fps = 20.0;
     /// Device timestamp tick rate used to convert nDevTimeStamp to ns.
     double device_tick_hz = 1.0e9;

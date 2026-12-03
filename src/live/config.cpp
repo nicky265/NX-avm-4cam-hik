@@ -118,6 +118,8 @@ LiveConfig loadLiveConfig(const std::string& path) {
     if (!camera.isNone()) {
         config.camera.width = intOr(camera, "width", config.camera.width);
         config.camera.height = intOr(camera, "height", config.camera.height);
+        config.camera.offset_x = intOr(camera, "offset_x", config.camera.offset_x);
+        config.camera.offset_y = intOr(camera, "offset_y", config.camera.offset_y);
         config.camera.fps = numberOr(camera, "fps", config.camera.fps);
         config.camera.device_tick_hz =
             numberOr(camera, "device_tick_hz", config.camera.device_tick_hz);
