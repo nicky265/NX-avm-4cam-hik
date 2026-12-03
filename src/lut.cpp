@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <opencv2/core.hpp>
 #include <stdexcept>
 #include <string>
@@ -107,6 +109,17 @@ bool insideImage(const Intrinsics& intrinsics, double u, double v, double theta_
 
 }  // namespace
 
+// Weight conventions (shared by buildCylindricalLut and the PLUT/PWGT files):
+//   * weight == 0 and map == -1 outside the camera footprint;
+//   * inside the footprint weight is in (0, 1] and the per-camera maximum is
+//     normalized to exactly 1.0.
+// The *cross-camera* partition of unity (sum of the N camera weights == 1 on
+// every output pixel) cannot be produced by a single-camera build: it needs all
+// cameras at once. It is therefore applied once at load time by
+// CpuStitchEngine::configure(), which validates |sum-1| <= 1e-4 and normalizes
+// with a warning when a LUT set is not partition-normalized. Both the builder
+// and the on-disk path go through that same load-time normalization.
+
 Lut buildCylindricalLut(const Intrinsics& intrinsics, const Extrinsics& extrinsics, int out_width,
                         int out_height, double fov_h_deg, double blend_sigma_deg) {
     if (intrinsics.K.empty() || extrinsics.R_cw.empty()) {
@@ -156,6 +169,15 @@ Lut buildCylindricalLut(const Intrinsics& intrinsics, const Extrinsics& extrinsi
             lut.mapy.at<float>(row, column) = static_cast<float>(v);
             lut.weight.at<float>(row, column) = static_cast<float>(weight);
         }
+    }
+    // Per-camera convention: the largest weight is 1.0. The Gaussian already
+    // peaks at 1.0 at the camera forward direction, but resampling onto the
+    // panorama grid can miss it; normalize explicitly so every LUT path obeys
+    // the same convention.
+    double max_weight = 0.0;
+    cv::minMaxLoc(lut.weight, nullptr, &max_weight);
+    if (max_weight > 0.0 && std::fabs(max_weight - 1.0) > 1e-6) {
+        lut.weight /= max_weight;
     }
     return lut;
 }
@@ -269,6 +291,19 @@ cv::Mat readWeightBin(const std::string& path, int camera_index) {
                 static_cast<std::streamsize>(weight.total() * sizeof(float)));
     if (!stream.good()) {
         throw std::runtime_error("truncated weight payload: " + path);
+    }
+    // Validate the on-disk map so a corrupt LUT fails at load, not at frame
+    // time: finite, non-negative, and within the per-camera [0, 1] convention.
+    if (!cv::checkRange(weight, true, nullptr, -1e-6, std::numeric_limits<double>::infinity())) {
+        throw std::runtime_error("weight map has negative or non-finite values: " + path);
+    }
+    double max_weight = 0.0;
+    cv::minMaxLoc(weight, nullptr, &max_weight);
+    if (max_weight > 1.0 + 1e-4) {
+        std::fprintf(stderr,
+                     "WARN readWeightBin: %s has max weight %.6f (>1); normalizing by max\n",
+                     path.c_str(), max_weight);
+        weight /= max_weight;
     }
     return weight;
 }

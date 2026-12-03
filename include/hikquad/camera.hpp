@@ -44,6 +44,10 @@ struct CameraConfig {
     std::string trigger_mode = "Off";
     std::string trigger_source = "Software";
     std::string trigger_activation = "RisingEdge";
+    /// Extra delay applied after each software trigger (GenICam TriggerDelay, us).
+    /// Used by the optional software-trigger mode to stagger exposures; ignored
+    /// in free-run.
+    double trigger_delay_us = 0.0;
 
     int image_node_num = 8;
     int usb_transfer_ways = 8;        // MV_USB_SetTransferWays, max 8 on this model
@@ -93,6 +97,11 @@ struct Frame {
     bool complete = false;
 };
 
+/// Outcome of a raw (no-conversion) grab. `NoData` means the SDK had no frame
+/// within the timeout; `Incomplete` means a truncated USB3 Vision frame was
+/// dropped by the capture thread (the caller decides whether to retry).
+enum class RawGrabStatus { Ok, NoData, Incomplete };
+
 class Camera {
 public:
     Camera();
@@ -110,6 +119,22 @@ public:
     bool grab(Frame& frame) {
         return grab(frame, config_.grab_timeout_ms);
     }
+
+    /// Zero-copy raw capture path used by the live pipeline.
+    ///
+    /// Copies exactly the device frame (stride-aware) into `raw_dst` as an
+    /// 8-bit/16-bit single-channel cv::Mat, reusing its buffer when the shape
+    /// and type already match (no per-frame allocation after the first call).
+    /// `frame.raw` aliases `raw_dst`; no BGR conversion and no clone are
+    /// performed. On `Ok` the information buffer has already been released, so
+    /// the caller owns the pixels. `Incomplete` is returned (not thrown) for a
+    /// truncated frame; the capture thread counts and drops it.
+    RawGrabStatus grabRaw(Frame& frame, cv::Mat& raw_dst, int timeout_ms);
+
+    /// Device timestamp tick frequency in Hz, read from the SDK. Returns 0 when
+    /// the node is unavailable (the live source then estimates drift itself).
+    double deviceTickFrequency() const;
+
     bool triggerSoftware();
 
     CameraSettings settings() const;

@@ -15,9 +15,12 @@ endif()
 
 add_library(hikquad_gpu STATIC ${HIKQUAD_GPU_SOURCES})
 target_include_directories(hikquad_gpu PUBLIC "${CMAKE_SOURCE_DIR}/include")
+# No cross-translation-unit __device__ calls: relocatable device code is not
+# needed, and keeping it OFF lets the plain C++ executables (apps/tools/tests)
+# link this static library without an nvcc -dlink step.
 set_target_properties(hikquad_gpu PROPERTIES
   CUDA_ARCHITECTURES "${HIK_QUAD_CUDA_ARCH}"
-  CUDA_SEPARABLE_COMPILATION ON
+  CUDA_SEPARABLE_COMPILATION OFF
 )
 target_link_libraries(hikquad_gpu
   PUBLIC

@@ -61,6 +61,9 @@ if(HIK_QUAD_ENABLE_CUDA)
     endif()
     if(_hik_cuda_ok)
       message(STATUS "CUDA: ${CMAKE_CUDA_COMPILER_VERSION} (${_hik_cuda_nvcc}), arch=${CMAKE_CUDA_ARCHITECTURES}")
+      # Lets plain-C++ tools/tests (bench_gpu, future GPU-aware helpers) include
+      # cuda_runtime.h and report "built without CUDA" cleanly otherwise.
+      add_compile_definitions(HIK_QUAD_ENABLE_CUDA=1)
     endif()
   endif()
 

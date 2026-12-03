@@ -88,11 +88,17 @@ struct Frame {
     cv::Mat raw;  ///< CV_8UC1 Bayer/Mono, CV_8UC3 BGR/RGB; no forced clone
     std::shared_ptr<FrameBuffer> buffer;
 
-    /// Device timestamp in nanoseconds when the source exposes one, else -1.
-    /// P1 replay uses ticks * 1e9 / device_tick_hz; camera uses nDevTimeStamp.
+    /// Camera/replay exposure start mapped to the host CLOCK_MONOTONIC_RAW
+    /// timebase, in ns; -1 when the source has no usable timestamp.
+    ///
+    /// The live camera path fills this with "estimated exposure start" =
+    /// host-mapped device stamp - exposure_us (see
+    /// docs/DESIGN_01_CAPTURE_SYNC.md). Consumers that need the exposure
+    /// midpoint must use exposureMidNs() (start + exposure/2), not this field.
+    /// Sync uses differences of exposureMidNs(), so the exact anchor cancels.
     std::int64_t device_ts_ns = -1;
     std::uint64_t device_ts_ticks = 0;  ///< raw 64-bit MVS device stamp
-    double device_tick_hz = 0.0;        ///< 0 when unknown
+    double device_tick_hz = 0.0;        ///< SDK value, or regression estimate; 0 when unknown
 
     std::int64_t host_rx_ns = 0;    ///< CLOCK_MONOTONIC_RAW at receive/complete
     std::int64_t host_time_ns = 0;  ///< system clock (epoch) at receive/complete

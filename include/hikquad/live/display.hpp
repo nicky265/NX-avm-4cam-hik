@@ -91,6 +91,12 @@ public:
     void stop() override;
     DisplaySinkStats stats() const override;
 
+    // Additive dir04 helpers (P2): the actual port is useful when config.port==0
+    // (ephemeral bind, tests) and the JSON is what GET /status serves, so dir07
+    // or a page can merge pipeline stats with display stats in one place.
+    int httpPort() const;
+    std::string statusJson() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -86,12 +86,19 @@ bool SyncSelector::select(SyncedSet& set) {
     set.target_ns = (*minmax.first + *minmax.second) / 2;
     set.skew_ms = static_cast<double>(*minmax.second - *minmax.first) / 1.0e6;
 
-    std::int64_t newest_host_rx = 0;
+    // Staleness is judged per frame: a set is stale when *any* camera frame is
+    // older than max_age_ms. Using the newest frame would let one wedged camera
+    // pass forever as long as the others keep delivering.
+    std::int64_t oldest_host_rx = 0;
     for (const Frame& frame : set.frames) {
-        newest_host_rx = std::max(newest_host_rx, frame.host_rx_ns);
+        if (frame.host_rx_ns <= 0) {
+            continue;
+        }
+        oldest_host_rx =
+            oldest_host_rx == 0 ? frame.host_rx_ns : std::min(oldest_host_rx, frame.host_rx_ns);
     }
-    if (newest_host_rx > 0 && config_.max_age_ms > 0.0) {
-        const double age_ms = static_cast<double>(monotonicNowNs() - newest_host_rx) / 1.0e6;
+    if (oldest_host_rx > 0 && config_.max_age_ms > 0.0) {
+        const double age_ms = static_cast<double>(monotonicNowNs() - oldest_host_rx) / 1.0e6;
         if (age_ms > config_.max_age_ms) {
             set.stale = true;
             set.drop_reason = "frame set is stale (" + std::to_string(age_ms) + " ms old)";

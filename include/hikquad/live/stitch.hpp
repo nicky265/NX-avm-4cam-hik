@@ -52,7 +52,15 @@ public:
     virtual bool stitch(const SyncedSet& set, cv::Mat& out_bgr, std::string* error) = 0;
 };
 
-/// CPU engine (P1: exact port of hikquad::stitchFrames with reusable buffers).
+/// Per-phase wall-clock cost of the last stitch() call. Diagnostics only: it is
+/// not part of the hot-path contract and may be reported by benchmarks.
+struct StitchTimings {
+    double demosaic_ms = 0.0;
+    double blend_ms = 0.0;
+    double total_ms = 0.0;
+};
+
+/// CPU engine (P2: ROI remap + fused per-pixel blend, zero steady-state alloc).
 class CpuStitchEngine final : public StitchEngine {
 public:
     CpuStitchEngine();
@@ -64,6 +72,10 @@ public:
     bool available() const override;
     bool configure(const StitchConfig& config, std::string* error) override;
     bool stitch(const SyncedSet& set, cv::Mat& out_bgr, std::string* error) override;
+
+    /// Timings of the most recent successful stitch(). Additive diagnostics
+    /// accessor; frozen interfaces above are unchanged.
+    const StitchTimings& lastTimings() const;
 
 private:
     struct Impl;

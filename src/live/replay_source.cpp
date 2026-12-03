@@ -4,6 +4,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -159,6 +160,17 @@ struct ReplayFrameSource::Impl {
     std::array<std::uint64_t, 8> camera_sequence{};
     std::uint64_t set_sequence = 0;
 
+    // Global anchor that maps replay device ticks onto the host
+    // CLOCK_MONOTONIC_RAW timebase (see docs/DESIGN_01_CAPTURE_SYNC.md).
+    // The recorded device tick counters are approximately aligned across
+    // cameras; anchoring once (from the first frame's host_timestamp_ms) keeps
+    // relative skew equal to the device-tick spread instead of mixing the
+    // ~37 ms host-arrival spread of the recording tool back in.
+    bool anchor_valid = false;
+    double anchor_host_mono_ns = 0.0;
+    double anchor_device_ns = 0.0;
+    double anchor_epoch_offset_ns = 0.0;
+
     Clock::time_point next_deadline{};
 
     bool waitForTick(std::chrono::milliseconds timeout) {
@@ -311,11 +323,31 @@ struct ReplayFrameSource::Impl {
                 return false;
             }
             next_set = 0;
+            anchor_valid = false;  // re-anchor the next pass to the host clock
         }
         const fs::path frame_dir = set_dirs[next_set++];
         std::array<MetaFrame, 8> meta{};
         std::array<bool, 8> present{};
         loadMeta(frame_dir, meta, present);
+
+        if (!anchor_valid && tick_hz > 0.0) {
+            for (int camera = 0; camera < camera_count; ++camera) {
+                if (!present[static_cast<std::size_t>(camera)]) {
+                    continue;
+                }
+                const MetaFrame& item = meta[static_cast<std::size_t>(camera)];
+                if (item.device_ticks == 0 || item.host_timestamp_ms <= 0.0) {
+                    continue;
+                }
+                anchor_epoch_offset_ns =
+                    static_cast<double>(monotonicNowNs() - systemNowNs());
+                anchor_host_mono_ns =
+                    item.host_timestamp_ms * 1.0e6 + anchor_epoch_offset_ns;
+                anchor_device_ns = static_cast<double>(item.device_ticks) * 1.0e9 / tick_hz;
+                anchor_valid = true;
+                break;
+            }
+        }
 
         set.frames.clear();
         set.frames.reserve(static_cast<std::size_t>(camera_count));
@@ -355,11 +387,18 @@ struct ReplayFrameSource::Impl {
             frame.buffer = std::move(slot);
             frame.device_ts_ticks = item.device_ticks;
             frame.device_tick_hz = tick_hz;
-            frame.device_ts_ns = (tick_hz > 0.0 && item.device_ticks > 0)
-                                     ? static_cast<std::int64_t>(
-                                           static_cast<double>(item.device_ticks) * 1.0e9 /
-                                           tick_hz)
-                                     : -1;
+            frame.device_ts_ns = -1;
+            if (anchor_valid && tick_hz > 0.0 && item.device_ticks > 0) {
+                // Map device ticks -> host CLOCK_MONOTONIC_RAW, then subtract
+                // the exposure to express an exposure start (same convention as
+                // the live camera path).
+                const double device_ns =
+                    static_cast<double>(item.device_ticks) * 1.0e9 / tick_hz;
+                const double mono_ns =
+                    anchor_host_mono_ns + (device_ns - anchor_device_ns);
+                frame.device_ts_ns = static_cast<std::int64_t>(
+                    std::llround(mono_ns - std::max(0.0, item.exposure_us) * 1000.0));
+            }
             frame.host_time_ns = static_cast<std::int64_t>(item.host_timestamp_ms * 1.0e6);
             frame.host_rx_ns = monotonicNowNs();
             frame.exposure_us = item.exposure_us;

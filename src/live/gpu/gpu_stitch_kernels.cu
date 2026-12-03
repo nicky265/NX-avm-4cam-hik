@@ -1,0 +1,373 @@
+// CUDA kernels for the realtime 4-camera stitch: Bayer demosaic + fused
+// remap/weighted-blend. dir03 owns this file.
+//
+// Kernel design (see docs/DESIGN_03_GPU.md for the measurements):
+//  * demosaic: one thread per source pixel of the ROI the LUT can actually
+//    sample (the maps only touch ~40% of the sensor), bilinear RGGB-style;
+//  * fused remap+blend: one thread per *output* pixel, block 256, loop over the
+//    4 cameras, texture fetch (normalized coords, linear filter) or __ldg
+//    bilinear, weights already normalized so the kernel never divides.
+#include "gpu_stitch_internal.hpp"
+
+#include <cmath>
+
+namespace hikquad::live::gpu {
+namespace {
+
+__device__ __forceinline__ int bayerColorAt(int x, int y, int pattern) {
+    // p = 2*(y&1) + (x&1); returns 0=R, 1=G, 2=B.
+    const int p = ((y & 1) << 1) | (x & 1);
+    if (pattern == kRggb) {
+        return (p == 0) ? 0 : ((p == 3) ? 2 : 1);
+    }
+    if (pattern == kGrbg) {
+        return (p == 1) ? 0 : ((p == 2) ? 2 : 1);
+    }
+    if (pattern == kGbrg) {
+        return (p == 2) ? 0 : ((p == 1) ? 2 : 1);
+    }
+    return (p == 3) ? 0 : ((p == 0) ? 2 : 1);  // kBggr
+}
+
+__device__ __forceinline__ float bayerRaw(const std::uint8_t* src, int src_w, int src_h,
+                                          std::size_t src_pitch, int x, int y) {
+    // Border pixels are irrelevant (maps only sample the sensor interior) but we
+    // clamp so a LUT built for another geometry can never read out of bounds.
+    x = min(max(x, 0), src_w - 1);
+    y = min(max(y, 0), src_h - 1);
+    return static_cast<float>(__ldg(src + static_cast<std::size_t>(y) * src_pitch + x));
+}
+
+__device__ __forceinline__ unsigned char roundClamp(float v) {
+    const int i = __float2int_rn(v);
+    return static_cast<unsigned char>(min(max(i, 0), 255));
+}
+
+// Site colour of the pixel (lx,ly) of a 2x2 quad. The engine aligns every ROI
+// origin to an even source coordinate, so the site of a quad pixel only depends
+// on (lx&1, ly&1) and the pattern: all branches below fold at compile time.
+template <int PATTERN>
+__device__ __forceinline__ constexpr int siteOf(int lx, int ly) {
+    const int p = ((ly & 1) << 1) | (lx & 1);
+    if (PATTERN == kRggb) {
+        return (p == 0) ? 0 : ((p == 3) ? 2 : 1);
+    }
+    if (PATTERN == kGrbg) {
+        return (p == 1) ? 0 : ((p == 2) ? 2 : 1);
+    }
+    if (PATTERN == kGbrg) {
+        return (p == 2) ? 0 : ((p == 1) ? 2 : 1);
+    }
+    return (p == 3) ? 0 : ((p == 0) ? 2 : 1);  // kBggr
+}
+
+// Straight-line bilinear demosaic of one quad pixel. `col_c` is the index of
+// the pixel centre in the 4x4 neighbourhood v[].
+template <int PATTERN, int LX, int LY>
+__device__ __forceinline__ uchar4 demosaicQuadPixel(const int* v) {
+    constexpr int SITE = siteOf<PATTERN>(LX, LY);
+    constexpr int LEFT = siteOf<PATTERN>(LX - 1, LY);
+    constexpr int col_c = (1 + LY) * 4 + 1 + LX;
+    const int c = v[col_c];
+    int r = 0;
+    int g = 0;
+    int b = 0;
+    if (SITE == 1) {
+        // Green site: horizontal neighbours carry one missing chroma, the
+        // vertical ones the other (order fixed by the pattern).
+        const int horiz = (v[col_c - 1] + v[col_c + 1] + 1) >> 1;
+        const int vert = (v[col_c - 4] + v[col_c + 4] + 1) >> 1;
+        g = c;
+        if (LEFT == 0) {
+            r = horiz;
+            b = vert;
+        } else {
+            b = horiz;
+            r = vert;
+        }
+    } else {
+        // Red/blue site: green from the orthogonal neighbours, the missing
+        // chroma from the four diagonals. Every value is an average of at most
+        // four bytes, so no clamp is needed.
+        g = (v[col_c - 4] + v[col_c + 4] + v[col_c - 1] + v[col_c + 1] + 2) >> 2;
+        const int diag = (v[col_c - 5] + v[col_c - 3] + v[col_c + 3] + v[col_c + 5] + 2) >> 2;
+        if (SITE == 0) {
+            r = c;
+            b = diag;
+        } else {
+            b = c;
+            r = diag;
+        }
+    }
+    return make_uchar4(static_cast<unsigned char>(b), static_cast<unsigned char>(g),
+                       static_cast<unsigned char>(r), 255);
+}
+
+template <int PATTERN>
+__global__ void __launch_bounds__(256) demosaicKernel(
+    const std::uint8_t* __restrict__ src, int src_w, int src_h, std::size_t src_pitch,
+    uchar4* __restrict__ dst, std::size_t dst_pitch, int x0, int y0, int roi_w, int roi_h) {
+    // One thread per 2x2 output quad. The four sites of a quad are always R, G,
+    // G and B, so the demosaic is straight line integer code and each 4x4
+    // neighbourhood is loaded once.
+    //
+    // The 2x2 write footprint matters: on this platform a thread writing more
+    // than two rows, or more than 8 bytes per row, drops the store bandwidth
+    // from ~38 GB/s to ~14 GB/s, and this pass is store bound.
+    const int qx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int qy = blockIdx.y * blockDim.y + threadIdx.y;
+    const int qw = (roi_w + 1) >> 1;
+    const int qh = (roi_h + 1) >> 1;
+    if (qx >= qw || qy >= qh) {
+        return;
+    }
+    const int x = x0 + 2 * qx;
+    const int y = y0 + 2 * qy;
+
+    int v[16];
+#pragma unroll
+    for (int dy = 0; dy < 4; ++dy) {
+#pragma unroll
+        for (int dx = 0; dx < 4; ++dx) {
+            v[dy * 4 + dx] =
+                static_cast<int>(bayerRaw(src, src_w, src_h, src_pitch, x + dx - 1, y + dy - 1));
+        }
+    }
+
+    const int x_end = x0 + roi_w;
+    const int y_end = y0 + roi_h;
+    std::uint8_t* row0 =
+        reinterpret_cast<std::uint8_t*>(dst) + static_cast<std::size_t>(y) * dst_pitch;
+
+    if (y < y_end) {
+        uchar4* row = reinterpret_cast<uchar4*>(row0);
+        if (x < x_end) {
+            row[x] = demosaicQuadPixel<PATTERN, 0, 0>(v);
+        }
+        if (x + 1 < x_end) {
+            row[x + 1] = demosaicQuadPixel<PATTERN, 1, 0>(v);
+        }
+    }
+    if (y + 1 < y_end) {
+        uchar4* row = reinterpret_cast<uchar4*>(row0 + dst_pitch);
+        if (x < x_end) {
+            row[x] = demosaicQuadPixel<PATTERN, 0, 1>(v);
+        }
+        if (x + 1 < x_end) {
+            row[x + 1] = demosaicQuadPixel<PATTERN, 1, 1>(v);
+        }
+    }
+}
+
+// Expand a tightly packed (3 bytes/texel) BGR band into the BGRx image the fused
+// pass samples. `src` is the band start (row 0 of the ROI) and `src_x0` the
+// source column the band starts at, so a full-width band is a plain copy.
+__global__ void __launch_bounds__(256) bgrToBgrxKernel(
+    const std::uint8_t* __restrict__ src, std::size_t src_pitch, uchar4* __restrict__ dst,
+    std::size_t dst_pitch, int x0, int y0, int roi_w, int roi_h, int src_x0) {
+    const int lx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= roi_w || ly >= roi_h) {
+        return;
+    }
+    const std::uint8_t* sp = src + static_cast<std::size_t>(ly) * src_pitch +
+                             static_cast<std::size_t>(src_x0 + lx) * 3;
+    const std::uint8_t b = __ldg(sp + 0);
+    const std::uint8_t g = __ldg(sp + 1);
+    const std::uint8_t r = __ldg(sp + 2);
+    uchar4* row = reinterpret_cast<uchar4*>(reinterpret_cast<std::uint8_t*>(dst) +
+                                            static_cast<std::size_t>(y0 + ly) * dst_pitch);
+    row[x0 + lx] = make_uchar4(b, g, r, 255);
+}
+
+// Bilinear BGRx sample at an absolute pixel-centre coordinate, for the __ldg
+// variant of the fused pass. The maps only name sensor pixels, so clamping at
+// the border is a guard rather than a visible border mode.
+__device__ __forceinline__ float4 sampleLdg(const uchar4* __restrict__ image, std::size_t pitch,
+                                            int width, int height, float x, float y) {
+    const float cx = fminf(fmaxf(x, 0.0F), static_cast<float>(width - 1));
+    const float cy = fminf(fmaxf(y, 0.0F), static_cast<float>(height - 1));
+    const int x0 = static_cast<int>(cx);
+    const int y0 = static_cast<int>(cy);
+    const int x1 = min(x0 + 1, width - 1);
+    const int y1 = min(y0 + 1, height - 1);
+    const float fx = cx - static_cast<float>(x0);
+    const float fy = cy - static_cast<float>(y0);
+    const std::uint8_t* base = reinterpret_cast<const std::uint8_t*>(image);
+    const uchar4 a = __ldg(reinterpret_cast<const uchar4*>(base +
+                                                            static_cast<std::size_t>(y0) * pitch) + x0);
+    const uchar4 b = __ldg(reinterpret_cast<const uchar4*>(base +
+                                                            static_cast<std::size_t>(y0) * pitch) + x1);
+    const uchar4 c = __ldg(reinterpret_cast<const uchar4*>(base +
+                                                            static_cast<std::size_t>(y1) * pitch) + x0);
+    const uchar4 d = __ldg(reinterpret_cast<const uchar4*>(base +
+                                                            static_cast<std::size_t>(y1) * pitch) + x1);
+    const float w00 = (1.0F - fx) * (1.0F - fy);
+    const float w10 = fx * (1.0F - fy);
+    const float w01 = (1.0F - fx) * fy;
+    const float w11 = fx * fy;
+    return make_float4(
+        static_cast<float>(a.x) * w00 + static_cast<float>(b.x) * w10 +
+            static_cast<float>(c.x) * w01 + static_cast<float>(d.x) * w11,
+        static_cast<float>(a.y) * w00 + static_cast<float>(b.y) * w10 +
+            static_cast<float>(c.y) * w01 + static_cast<float>(d.y) * w11,
+        static_cast<float>(a.z) * w00 + static_cast<float>(b.z) * w10 +
+            static_cast<float>(c.z) * w01 + static_cast<float>(d.z) * w11,
+        0.0F);
+}
+
+// Fused remap + weighted blend: one thread per output pixel, looping over the
+// cameras. LUT pixels with weight 0 or mapx < 0 contribute nothing (and cost
+// nothing, since the map is only read after the weight check). Weights are
+// normalised, so the common case does no division at all.
+template <bool USE_TEXTURE, bool DIVIDE>
+__global__ void __launch_bounds__(256) fusedRemapBlendKernel(
+    const CameraBuffers* __restrict__ cams, int count, int out_w, int out_h, int src_w, int src_h,
+    const float* __restrict__ inv_weight_sum, uchar3* __restrict__ out) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= out_w * out_h) {
+        return;
+    }
+    float4 acc = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    for (int i = 0; i < count; ++i) {
+        const CameraBuffers& cam = cams[i];
+        const float w = cam.weight[idx];
+        if (!(w > 0.0F)) {
+            continue;
+        }
+        const ushort2 m = cam.map[idx];
+        if (m.x == kMapInvalid) {
+            continue;
+        }
+        const float mx = static_cast<float>(m.x) * kMapFixedScale;
+        const float my = static_cast<float>(m.y) * kMapFixedScale;
+        float4 s;
+        if (USE_TEXTURE) {
+            s = tex2D<float4>(cam.texture, (mx + 0.5F) / static_cast<float>(src_w),
+                              (my + 0.5F) / static_cast<float>(src_h));
+            s.x *= 255.0F;
+            s.y *= 255.0F;
+            s.z *= 255.0F;
+        } else {
+            s = sampleLdg(cam.image, cam.image_pitch, src_w, src_h, mx, my);
+        }
+        acc.x = fmaf(s.x, w, acc.x);
+        acc.y = fmaf(s.y, w, acc.y);
+        acc.z = fmaf(s.z, w, acc.z);
+    }
+    if (DIVIDE) {
+        const float k = inv_weight_sum[idx];
+        acc.x *= k;
+        acc.y *= k;
+        acc.z *= k;
+    }
+    out[idx] = make_uchar3(roundClamp(acc.x), roundClamp(acc.y), roundClamp(acc.z));
+}
+
+}  // namespace
+
+cudaTextureObject_t createImageTexture(uchar4* image, std::size_t pitch, int width, int height) {
+    cudaResourceDesc res = {};
+    res.resType = cudaResourceTypePitch2D;
+    res.res.pitch2D.devPtr = image;
+    res.res.pitch2D.desc = cudaCreateChannelDesc<uchar4>();
+    res.res.pitch2D.width = width;
+    res.res.pitch2D.height = height;
+    res.res.pitch2D.pitchInBytes = pitch;
+
+    cudaTextureDesc tex = {};
+    tex.addressMode[0] = cudaAddressModeClamp;
+    tex.addressMode[1] = cudaAddressModeClamp;
+    tex.filterMode = cudaFilterModeLinear;
+    tex.readMode = cudaReadModeNormalizedFloat;
+    tex.normalizedCoords = 1;
+
+    cudaTextureObject_t obj = 0;
+    if (cudaCreateTextureObject(&obj, &res, &tex, nullptr) != cudaSuccess) {
+        return 0;
+    }
+    return obj;
+}
+
+void destroyTexture(cudaTextureObject_t texture) noexcept {
+    if (texture != 0) {
+        cudaDestroyTextureObject(texture);
+    }
+}
+
+cudaError_t launchDemosaic(const std::uint8_t* src, int src_w, int src_h, std::size_t src_pitch,
+                           uchar4* dst, std::size_t dst_pitch, int x0, int y0, int roi_w,
+                           int roi_h, int bayer_pattern, cudaStream_t stream) noexcept {
+    if (roi_w <= 0 || roi_h <= 0) {
+        return cudaSuccess;
+    }
+    // Each thread owns one 2x2 output quad; the pattern is a template parameter
+    // so the per-site formulas are straight line code.
+    const dim3 block(32, 8);
+    const int qw = (roi_w + 1) >> 1;
+    const int qh = (roi_h + 1) >> 1;
+    const dim3 grid((qw + block.x - 1) / block.x, (qh + block.y - 1) / block.y);
+    switch (bayer_pattern) {
+        case kRggb:
+            demosaicKernel<kRggb><<<grid, block, 0, stream>>>(src, src_w, src_h, src_pitch, dst,
+                                                              dst_pitch, x0, y0, roi_w, roi_h);
+            break;
+        case kGrbg:
+            demosaicKernel<kGrbg><<<grid, block, 0, stream>>>(src, src_w, src_h, src_pitch, dst,
+                                                              dst_pitch, x0, y0, roi_w, roi_h);
+            break;
+        case kGbrg:
+            demosaicKernel<kGbrg><<<grid, block, 0, stream>>>(src, src_w, src_h, src_pitch, dst,
+                                                              dst_pitch, x0, y0, roi_w, roi_h);
+            break;
+        default:
+            demosaicKernel<kBggr><<<grid, block, 0, stream>>>(src, src_w, src_h, src_pitch, dst,
+                                                              dst_pitch, x0, y0, roi_w, roi_h);
+            break;
+    }
+    return cudaGetLastError();
+}
+
+cudaError_t launchBgrToBgrx(const std::uint8_t* src, std::size_t src_pitch, uchar4* dst,
+                            std::size_t dst_pitch, int x0, int y0, int roi_w, int roi_h,
+                            int src_x0, cudaStream_t stream) noexcept {
+    if (roi_w <= 0 || roi_h <= 0) {
+        return cudaSuccess;
+    }
+    const dim3 block(32, 8);
+    const dim3 grid((roi_w + block.x - 1) / block.x, (roi_h + block.y - 1) / block.y);
+    bgrToBgrxKernel<<<grid, block, 0, stream>>>(src, src_pitch, dst, dst_pitch, x0, y0, roi_w,
+                                                roi_h, src_x0);
+    return cudaGetLastError();
+}
+
+cudaError_t launchFusedRemapBlend(const CameraBuffers* cams, int count, int out_w, int out_h,
+                                  int src_w, int src_h, bool use_texture,
+                                  const float* inv_weight_sum, uchar3* out,
+                                  cudaStream_t stream) noexcept {
+    const int pixels = out_w * out_h;
+    const int block = 256;
+    const int grid = (pixels + block - 1) / block;
+    if (use_texture) {
+        if (inv_weight_sum != nullptr) {
+            fusedRemapBlendKernel<true, true><<<grid, block, 0, stream>>>(
+                cams, count, out_w, out_h, src_w, src_h, inv_weight_sum, out);
+        } else {
+            fusedRemapBlendKernel<true, false><<<grid, block, 0, stream>>>(
+                cams, count, out_w, out_h, src_w, src_h, nullptr, out);
+        }
+    } else {
+        if (inv_weight_sum != nullptr) {
+            fusedRemapBlendKernel<false, true><<<grid, block, 0, stream>>>(
+                cams, count, out_w, out_h, src_w, src_h, inv_weight_sum, out);
+        } else {
+            fusedRemapBlendKernel<false, false><<<grid, block, 0, stream>>>(
+                cams, count, out_w, out_h, src_w, src_h, nullptr, out);
+        }
+    }
+    return cudaGetLastError();
+}
+
+
+
+}  // namespace hikquad::live::gpu

@@ -84,6 +84,19 @@ void CameraArray::open(const ArrayConfig& config) {
     const std::vector<DeviceInfo> ordered = orderDevices(available, config.device_order);
 
     std::vector<CameraConfig> configs = config.cameras;
+    if (configs.size() < static_cast<size_t>(config.camera_count) && !configs.empty()) {
+        // Some callers (e.g. apps/hik_quad_capture --serial) resize the array
+        // and then only fill in the serials, so appended entries fall back to
+        // CameraConfig struct defaults (1440x1080/30fps) instead of the config
+        // file defaults. Seed them from the first configured camera, which
+        // already carries config/default.json's defaults block.
+        const size_t configured = configs.size();
+        const CameraConfig seed = configs.front();
+        configs.resize(static_cast<size_t>(config.camera_count), seed);
+        for (size_t i = configured; i < configs.size(); ++i) {
+            configs[i].role = "cam" + std::to_string(i);
+        }
+    }
     configs.resize(static_cast<size_t>(config.camera_count));
     std::set<std::string> used_serials;
     for (int i = 0; i < config.camera_count; ++i) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <opencv2/imgproc.hpp>
 #include <sstream>
@@ -120,6 +121,51 @@ MV_GRAB_STRATEGY grabStrategy(const std::string& name) {
 
 void reportIgnored(const char* operation, int result, const std::string& detail = {}) {
     HIKQUAD_LOG(Warn) << operation << " ignored: " << mvsErrorText(result) << detail;
+}
+
+/// Copies one SDK image buffer into a reusable cv::Mat without converting or
+/// cloning. USB3 Vision transports may pad each row (nFrameLen > width*bytes),
+/// so the row stride is derived from the transport length: the capture thread
+/// writes only the meaningful width*bytes per row and never the padding.
+void copyRawPlane(const MV_FRAME_OUT_INFO_EX& info, uint32_t width, uint32_t height,
+                  uint64_t transport_size, const void* source, cv::Mat* dst) {
+    const int bytes_per_pixel = static_cast<int>(bytesPerPixel(info.enPixelType));
+    if (bytes_per_pixel != 1 && bytes_per_pixel != 2) {
+        throw std::runtime_error(
+            "grabRaw() supports 8/16-bit mono and Bayer formats only, got " +
+            pixelFormatName(info.enPixelType));
+    }
+    if (width == 0 || height == 0 || source == nullptr) {
+        throw std::runtime_error("grabRaw() received an empty frame");
+    }
+    const int type = bytes_per_pixel == 1 ? CV_8UC1 : CV_16UC1;
+    if (dst->cols != static_cast<int>(width) || dst->rows != static_cast<int>(height) ||
+        dst->type() != type) {
+        // Steady-state path: the FramePool slot already matches, so this only
+        // allocates once per camera (or on a geometry change).
+        dst->create(static_cast<int>(height), static_cast<int>(width), type);
+    }
+
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(bytes_per_pixel);
+    std::size_t stride = row_bytes;
+    if (transport_size >= row_bytes * static_cast<std::size_t>(height) &&
+        transport_size % static_cast<std::size_t>(height) == 0) {
+        stride = static_cast<std::size_t>(transport_size / height);
+    }
+    if (stride < row_bytes) {
+        stride = row_bytes;
+    }
+
+    const auto* src = static_cast<const unsigned char*>(source);
+    if (stride == row_bytes && dst->isContinuous()) {
+        std::memcpy(dst->data, src, row_bytes * static_cast<std::size_t>(height));
+        return;
+    }
+    for (uint32_t row = 0; row < height; ++row) {
+        std::memcpy(dst->ptr(static_cast<int>(row)),
+                    src + static_cast<std::size_t>(row) * stride, row_bytes);
+    }
 }
 
 std::string joinAvailable(const std::vector<UsbDevice>& devices) {
@@ -273,6 +319,9 @@ struct Camera::Impl {
         if (config.trigger_mode == "On") {
             setEnum("TriggerSource", config.trigger_source, true, "TriggerSource");
             setEnum("TriggerActivation", config.trigger_activation, false, "TriggerActivation");
+            if (config.trigger_delay_us > 0.0) {
+                setFloat("TriggerDelay", config.trigger_delay_us, false, "TriggerDelay");
+            }
         }
 
         setEnum("ExposureAuto", config.exposure_auto, false, "ExposureAuto");
@@ -390,9 +439,14 @@ struct Camera::Impl {
         return out;
     }
 
-    bool grab(const CameraConfig& config, const DeviceInfo& device, Frame* frame, int timeout_ms) {
+    bool grab(const CameraConfig& config, const DeviceInfo& device, Frame* frame,
+              cv::Mat* raw_dst, int timeout_ms, RawGrabStatus* status) {
         if (handle == nullptr || !grabbing) {
             throw std::runtime_error("grab() called on a camera that is not grabbing");
+        }
+        const bool raw_only = raw_dst != nullptr;
+        if (status != nullptr) {
+            *status = RawGrabStatus::NoData;
         }
         MV_FRAME_OUT out{};
         uint64_t expected_size = 0;
@@ -409,6 +463,9 @@ struct Camera::Impl {
             const int result = MV_CC_GetImageBuffer(
                 handle, &out, static_cast<unsigned int>(std::max(1, timeout_ms)));
             if (static_cast<unsigned int>(result) == MV_E_NODATA) {
+                if (status != nullptr) {
+                    *status = RawGrabStatus::NoData;
+                }
                 return false;
             }
             checkMvs(result, "MV_CC_GetImageBuffer");
@@ -430,6 +487,24 @@ struct Camera::Impl {
                               << ": transport=" << transport_size << " expected=" << expected_size
                               << " lost_packets=" << frame_info.nLostPacket;
             MV_CC_FreeImageBuffer(handle, &out);
+            if (raw_only) {
+                // The live capture thread never blocks on retries: a truncated
+                // frame is counted and dropped, and the next frame is used.
+                // Keep the transport metadata on the in/out frame so the
+                // capture watchdog can log why it is reconnecting.
+                if (frame != nullptr) {
+                    frame->width = width;
+                    frame->height = height;
+                    frame->transport_size = transport_size;
+                    frame->expected_size = expected_size;
+                    frame->lost_packets = frame_info.nLostPacket;
+                    frame->complete = false;
+                }
+                if (status != nullptr) {
+                    *status = RawGrabStatus::Incomplete;
+                }
+                return false;
+            }
             if (incomplete_attempts++ >= config.incomplete_frame_retries) {
                 std::ostringstream message;
                 message << "incomplete frame from " << device.serial << " after "
@@ -480,6 +555,19 @@ struct Camera::Impl {
         result_frame.expected_size = expected_size;
         result_frame.lost_packets = info.nLostPacket;
         result_frame.complete = true;
+
+        if (raw_only) {
+            // Zero-copy live path: one stride-aware memcpy into the caller-owned
+            // ring slot; no clone and no BGR conversion. The SDK buffer is
+            // released by BufferGuard when this scope ends.
+            copyRawPlane(info, width, height, transport_size, out.pBufAddr, raw_dst);
+            result_frame.raw = *raw_dst;
+            *frame = std::move(result_frame);
+            if (status != nullptr) {
+                *status = RawGrabStatus::Ok;
+            }
+            return true;
+        }
 
         if (config.keep_raw) {
             if (isEightBitContainer(info.enPixelType)) {
@@ -545,6 +633,9 @@ struct Camera::Impl {
         }
 
         *frame = std::move(result_frame);
+        if (status != nullptr) {
+            *status = RawGrabStatus::Ok;
+        }
         return true;
     }
 };
@@ -616,7 +707,22 @@ void Camera::stop() noexcept {
 }
 
 bool Camera::grab(Frame& frame, int timeout_ms) {
-    return impl_->grab(config_, device_, &frame, timeout_ms);
+    return impl_->grab(config_, device_, &frame, nullptr, timeout_ms, nullptr);
+}
+
+RawGrabStatus Camera::grabRaw(Frame& frame, cv::Mat& raw_dst, int timeout_ms) {
+    RawGrabStatus status = RawGrabStatus::NoData;
+    impl_->grab(config_, device_, &frame, &raw_dst, timeout_ms, &status);
+    return status;
+}
+
+double Camera::deviceTickFrequency() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->handle == nullptr) {
+        return 0.0;
+    }
+    const int64_t hz = readInt(impl_->handle, "DeviceTimestampTickFrequency", 0);
+    return hz > 0 ? static_cast<double>(hz) : 0.0;
 }
 
 bool Camera::triggerSoftware() {

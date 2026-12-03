@@ -296,24 +296,6 @@ std::string unavailableMessage(const std::string& name, const std::string& file)
 
 }  // namespace
 
-struct MjpegSink::Impl : UnavailableSink {};
-MjpegSink::MjpegSink() : impl_(std::make_unique<Impl>()) {}
-MjpegSink::~MjpegSink() = default;
-std::string MjpegSink::name() const { return "mjpeg"; }
-bool MjpegSink::start(const DisplaySinkConfig&, std::string* error) {
-    setError(error, unavailableMessage("mjpeg", "src/live/display_mjpeg.cpp"));
-    return false;
-}
-bool MjpegSink::push(const cv::Mat&, bool* dropped, std::string* error) {
-    if (dropped != nullptr) {
-        *dropped = true;
-    }
-    setError(error, unavailableMessage("mjpeg", "src/live/display_mjpeg.cpp"));
-    return false;
-}
-void MjpegSink::stop() {}
-DisplaySinkStats MjpegSink::stats() const { return impl_->stats; }
-
 struct RtspSink::Impl : UnavailableSink {};
 RtspSink::RtspSink() : impl_(std::make_unique<Impl>()) {}
 RtspSink::~RtspSink() = default;

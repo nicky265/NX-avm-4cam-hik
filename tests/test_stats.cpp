@@ -1,5 +1,6 @@
 #include "test_common.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -58,24 +59,37 @@ void run() {
     one.capture_ns = 1;
     one.sync_ns = 2;
     stats.recordFrame(one);
+    // dir07: CSV rows are emitted once per second by the stats ticker; wait for
+    // at least one complete row before closing.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2200));
     stats.closeCsv();
     CHECK(!stats.csvOpen());
     std::ifstream input(csv);
     CHECK(input.good());
     std::string line;
     int lines = 0;
+    int columns = 0;
     while (std::getline(input, line)) {
         ++lines;
+        if (lines == 2) {
+            columns = 1;
+            for (char c : line) {
+                columns += c == ',' ? 1 : 0;
+            }
+        }
     }
-    CHECK(lines == 2);  // header + one row after openCsv
+    CHECK_MSG(lines >= 2, "header + at least one per-second row");  // header + row(s)
+    CHECK_MSG(columns == 25, "csv column count " + std::to_string(columns));
     std::remove(csv.c_str());
 
     bool watchdog = false;
     stats.setWatchdogCallback([&watchdog](const std::string&) { watchdog = true; });
     stats.reportWatchdog("test");
     CHECK(watchdog);
-    CHECK(!stats.startStatusServer(9099, &error));
-    CHECK(error.find("not implemented") != std::string::npos);
+    CHECK_MSG(stats.startStatusServer(19107, &error), error);
+    stats.stopStatusServer();
+    CHECK_MSG(!stats.startStatusServer(0, &error), "port 0 must be rejected");
+    CHECK(!error.empty());
 }
 
 TEST_MAIN("test_stats")
