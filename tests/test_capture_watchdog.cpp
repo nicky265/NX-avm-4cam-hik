@@ -87,6 +87,74 @@ void testResetStartsFromCleanState() {
     CHECK(!watchdog.onIncomplete(kBase + 11'000'000, 1, 2, 0).reconnect);
 }
 
+void testBackoffLadderReachesThirtySeconds() {
+    IncompleteWatchdog watchdog;
+    watchdog.reset(kBase);
+    const int expected[] = {1000, 2000, 5000, 10000, 30000, 30000};
+    for (int i = 0; i < 6; ++i) {
+        CHECK_EQ(watchdog.backoffMs(), expected[i]);
+        watchdog.noteReconnect();
+    }
+    CHECK_EQ(watchdog.backoffAttempt(), 6);
+}
+
+void testReconnectFuseStopsReconnecting() {
+    IncompleteWatchdog watchdog;
+    watchdog.reset(kBase);
+    // Five reconnect cycles, each without a single complete frame.
+    for (int i = 0; i < kReconnectFuseFailures; ++i) {
+        WatchdogDecision decision;
+        for (int run = 1; run <= kIncompleteReconnectRun; ++run) {
+            decision = watchdog.onIncomplete(kBase + (i * 100 + run) * 1'000'000, 531220,
+                                             6'291'456, 0);
+        }
+        CHECK(decision.reconnect);
+        watchdog.noteReconnect();
+    }
+    CHECK(watchdog.fused());
+    CHECK_EQ(watchdog.consecutiveFailures(), kReconnectFuseFailures);
+    // Fuse open: the run keeps growing but no further reconnect is requested.
+    const WatchdogDecision after =
+        watchdog.onIncomplete(kBase + 9'000'000'000, 531220, 6'291'456, 0);
+    CHECK(!after.reconnect);
+    CHECK_EQ(std::string(after.reason), std::string("reconnect fuse open"));
+    // Idle (grab timeout) path is suppressed as well.
+    const WatchdogDecision idle = watchdog.onIdle(kBase + 12'000'000'000);
+    CHECK(!idle.reconnect);
+}
+
+void testCompleteFrameClearsFuse() {
+    IncompleteWatchdog watchdog;
+    watchdog.reset(kBase);
+    for (int i = 0; i < kReconnectFuseFailures; ++i) {
+        for (int run = 1; run <= kIncompleteReconnectRun; ++run) {
+            watchdog.onIncomplete(kBase + (i * 100 + run) * 1'000'000, 1, 2, 0);
+        }
+        watchdog.noteReconnect();
+    }
+    CHECK(watchdog.fused());
+    watchdog.onComplete(kBase + 5'000'000'000);
+    CHECK(!watchdog.fused());
+    CHECK_EQ(watchdog.consecutiveFailures(), 0);
+    CHECK_EQ(watchdog.backoffMs(), 1000);
+    WatchdogDecision decision;
+    for (int run = 1; run <= kIncompleteReconnectRun; ++run) {
+        decision = watchdog.onIncomplete(kBase + 5'000'000'000 + run * 1'000'000, 1, 2, 0);
+    }
+    CHECK(decision.reconnect);
+}
+
+void testReconnectCapsConsecutiveFailures() {
+    IncompleteWatchdog watchdog;
+    watchdog.reset(kBase);
+    for (int i = 0; i < 12; ++i) {
+        watchdog.noteReconnect();
+    }
+    CHECK_EQ(watchdog.consecutiveFailures(), kReconnectFuseFailures);
+    CHECK_EQ(watchdog.backoffAttempt(), 12);
+    CHECK_EQ(watchdog.backoffMs(), 30000);
+}
+
 }  // namespace
 
 void run() {
@@ -95,6 +163,10 @@ void run() {
     testIdleTimeoutUsesNoCompleteLimit();
     testCompleteFrameClearsRun();
     testResetStartsFromCleanState();
+    testBackoffLadderReachesThirtySeconds();
+    testReconnectFuseStopsReconnecting();
+    testCompleteFrameClearsFuse();
+    testReconnectCapsConsecutiveFailures();
 }
 
 TEST_MAIN("test_capture_watchdog")

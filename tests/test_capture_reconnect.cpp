@@ -16,8 +16,9 @@ void testBackoffSchedule() {
     CHECK_EQ(reconnectBackoffMs(1), 1000);
     CHECK_EQ(reconnectBackoffMs(2), 2000);
     CHECK_EQ(reconnectBackoffMs(3), 5000);
-    CHECK_EQ(reconnectBackoffMs(4), 5000);
-    CHECK_EQ(reconnectBackoffMs(99), 5000);
+    CHECK_EQ(reconnectBackoffMs(4), 10000);
+    CHECK_EQ(reconnectBackoffMs(5), 30000);
+    CHECK_EQ(reconnectBackoffMs(99), 30000);
 }
 
 void testLadderAdvancesPerReconnectAndResetsOnSuccess() {
@@ -30,7 +31,9 @@ void testLadderAdvancesPerReconnectAndResetsOnSuccess() {
     watchdog.noteReconnect();
     CHECK_EQ(watchdog.backoffMs(), 5000);
     watchdog.noteReconnect();
-    CHECK_EQ(watchdog.backoffMs(), 5000);  // capped
+    CHECK_EQ(watchdog.backoffMs(), 10000);
+    watchdog.noteReconnect();
+    CHECK_EQ(watchdog.backoffMs(), 30000);  // capped
 
     // A single complete frame clears the ladder, as required after success.
     watchdog.onComplete(2'000'000'000);

@@ -19,6 +19,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <opencv2/imgproc.hpp>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -92,6 +93,29 @@ double triggerDelayForCamera(int index) {
     return value;
 }
 
+/// Diagnostic A/B switch for the 09 investigation: HIKQ_LIVE_GRAB_MODE=bgr makes
+/// the capture thread use Camera::grab() (Bayer->BGR, like hik_quad_capture)
+/// instead of the production zero-copy grabRaw() path. The ring slot then holds
+/// a BGR->gray copy; it is a diagnostic-only extra copy, never the default.
+bool bgrGrabMode() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("HIKQ_LIVE_GRAB_MODE");
+        return text != nullptr && std::string(text) == "bgr";
+    }();
+    return enabled;
+}
+
+/// HIKQ_LIVE_WATCHDOG=0 keeps counting incomplete frames but never soft
+/// reconnects, so an A/B can show whether the reconnect itself amplifies the
+/// truncation (09 P0-B).
+bool watchdogSoftReconnectEnabled() {
+    static const bool enabled = [] {
+        const char* text = std::getenv("HIKQ_LIVE_WATCHDOG");
+        return text == nullptr || std::string(text) != "0";
+    }();
+    return enabled;
+}
+
 hikquad::CameraConfig makeCameraConfig(const CameraLiveConfig& live, int index,
                                        const std::string& serial) {
     hikquad::CameraConfig config;
@@ -119,7 +143,10 @@ hikquad::CameraConfig makeCameraConfig(const CameraLiveConfig& live, int index,
     config.image_node_num = live.image_node_num;
     config.grab_strategy = live.grab_strategy;
     config.grab_timeout_ms = live.grab_timeout_ms;
-    config.incomplete_frame_retries = 0;  // never block the capture thread
+    // The raw path never retries (the capture thread must not block). The BGR
+    // diagnostic mode mirrors hik_quad_capture (3 retries) so the A/B isolates
+    // the grab path rather than the retry policy.
+    config.incomplete_frame_retries = bgrGrabMode() ? 3 : 0;
     config.usb_transfer_ways = live.usb_transfer_ways;
     config.usb_transfer_size = live.usb_transfer_size;
     HIKQUAD_LOG(Info) << "live camera cfg cam" << index << ": node=" << config.image_node_num
@@ -168,6 +195,7 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
         bool open = false;
         bool failed = false;
         bool opened_once = false;
+        bool fuse_reported = false;
         std::thread thread;
 
         [[nodiscard]] bool hasNewFrameLocked() const {
@@ -375,9 +403,30 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
                 }
 
                 hikquad::Frame legacy;
-                const RawGrabStatus status =
-                    channel.camera.grabRaw(legacy, slot->image, channel.camera_config.grab_timeout_ms);
-                const std::int64_t host_rx_ns = monotonicNowNs();
+                // HIKQ_LIVE_GRAB_MODE=bgr: capture-side A/B. Camera::grab() converts
+                // Bayer->BGR inside the SDK and retries incomplete frames exactly like
+                // hik_quad_capture; the ring slot then gets one BGR->gray copy.
+                std::int64_t host_rx_ns = 0;
+                RawGrabStatus status = RawGrabStatus::NoData;
+                if (bgrGrabMode()) {
+                    const bool grabbed =
+                        channel.camera.grab(legacy, channel.camera_config.grab_timeout_ms);
+                    host_rx_ns = monotonicNowNs();
+                    status = grabbed ? RawGrabStatus::Ok : RawGrabStatus::NoData;
+                    if (grabbed) {
+                        if (legacy.bgr.channels() == 3) {
+                            cv::cvtColor(legacy.bgr, slot->image, cv::COLOR_BGR2GRAY);
+                        } else if (legacy.bgr.channels() == 1) {
+                            legacy.bgr.copyTo(slot->image);
+                        } else {
+                            throw std::runtime_error("BGR grab returned an unexpected channel count");
+                        }
+                    }
+                } else {
+                    status = channel.camera.grabRaw(legacy, slot->image,
+                                                    channel.camera_config.grab_timeout_ms);
+                    host_rx_ns = monotonicNowNs();
+                }
 
                 if (status == RawGrabStatus::Incomplete) {
                     const capture::WatchdogDecision decision = channel.watchdog.onIncomplete(
@@ -398,6 +447,17 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
                     if (decision.reconnect) {
                         watchdogReconnect(channel, decision);
                         consecutive_timeouts = 0;
+                    } else if (channel.watchdog.fused() && !channel.fuse_reported) {
+                        // 5 reconnects in a row produced no complete frame: stop
+                        // hammering the link (each reopen also resets the USB
+                        // device) and surface the condition (09 section P0-B).
+                        channel.fuse_reported = true;
+                        HIKQUAD_LOG(Error)
+                            << "cam" << channel.index << " (" << channel.serial
+                            << ") reconnect fuse open after "
+                            << channel.watchdog.consecutiveFailures()
+                            << " reconnects without a complete frame; staying open and counting"
+                            << " (a USB re-enumeration is likely required)";
                     }
                     continue;  // truncated frames are never published
                 }
@@ -462,6 +522,7 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
                     frame.device_ts_ns = -1;
                 }
                 channel.watchdog.onComplete(host_rx_ns);
+                channel.fuse_reported = false;
                 publish(channel, std::move(frame));
             } catch (const std::exception& error) {
                 const std::string message = error.what();
@@ -682,6 +743,11 @@ void CameraFrameSource::start(const FrameSourceConfig& config) {
                        std::to_string(impl_->size.height) + " @ " +
                        std::to_string(impl_->config.fps) + " fps" +
                        (impl_->config.software_trigger ? ", software-trigger" : ", free-run") + ")";
+        HIKQUAD_LOG(Info) << "live grab mode="
+                          << (bgrGrabMode() ? "bgr (Camera::grab, diagnostic A/B)"
+                                            : "raw (Camera::grabRaw, zero-copy)")
+                          << " watchdog_soft_reconnect="
+                          << (watchdogSoftReconnectEnabled() ? "on" : "off (diagnostic)");
         for (auto& channel : impl_->channels) {
             impl_->startChannel(*channel);
         }

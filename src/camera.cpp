@@ -272,6 +272,53 @@ struct Camera::Impl {
         reportIgnored(operation, result);
     }
 
+    /// GenICam ROI is order sensitive on this sensor: growing Width/Height while
+    /// a non-zero offset is still applied is rejected with 0x80000102 (09 P1-5).
+    /// Reset the offsets first, apply the target size, then the target offsets.
+    /// When the target size is rejected, fall back to 1440x1080/offset 0 and log
+    /// it, so a failed ROI switch can never leave the camera unusable.
+    void applyRoi(const CameraConfig& config) {
+        setInt("OffsetX", 0, false, "OffsetX reset");
+        setInt("OffsetY", 0, false, "OffsetY reset");
+
+        bool applied = true;
+        try {
+            setInt("Width", config.width, true, "Width");
+            setInt("Height", config.height, true, "Height");
+        } catch (const std::exception& error) {
+            applied = false;
+            HIKQUAD_LOG(Warn) << "ROI switch to " << config.width << "x" << config.height
+                              << " failed (" << error.what()
+                              << "); falling back to 1440x1080 offset 0";
+        }
+        if (applied) {
+            setInt("OffsetX", config.offset_x, false, "OffsetX");
+            setInt("OffsetY", config.offset_y, false, "OffsetY");
+            const int64_t applied_width = readInt(handle, "Width", config.width);
+            const int64_t applied_height = readInt(handle, "Height", config.height);
+            const int64_t applied_x = readInt(handle, "OffsetX", 0);
+            const int64_t applied_y = readInt(handle, "OffsetY", 0);
+            if (applied_width != config.width || applied_height != config.height ||
+                applied_x != config.offset_x || applied_y != config.offset_y) {
+                HIKQUAD_LOG(Warn) << "ROI requested " << config.width << "x" << config.height
+                                  << " offset=(" << config.offset_x << "," << config.offset_y
+                                  << ") but the device reports " << applied_width << "x"
+                                  << applied_height << " offset=(" << applied_x << ","
+                                  << applied_y << ")";
+            }
+        } else {
+            setInt("Width", 1440, true, "Width fallback");
+            setInt("Height", 1080, true, "Height fallback");
+            setInt("OffsetX", 0, false, "OffsetX fallback");
+            setInt("OffsetY", 0, false, "OffsetY fallback");
+        }
+        HIKQUAD_LOG(Info) << "ROI requested=" << config.width << "x" << config.height << " offset=("
+                          << config.offset_x << "," << config.offset_y << ") device="
+                          << readInt(handle, "Width", 0) << "x" << readInt(handle, "Height", 0)
+                          << " offset=(" << readInt(handle, "OffsetX", 0) << ","
+                          << readInt(handle, "OffsetY", 0) << ")" << (applied ? "" : " (fallback)");
+    }
+
     void apply(const CameraConfig& config) {
         if (handle == nullptr) {
             throw std::runtime_error("camera is not open");
@@ -282,10 +329,7 @@ struct Camera::Impl {
         }
 
         setEnum("AcquisitionMode", "Continuous", false, "AcquisitionMode");
-        setInt("Width", config.width, true, "Width");
-        setInt("Height", config.height, true, "Height");
-        setInt("OffsetX", config.offset_x, false, "OffsetX");
-        setInt("OffsetY", config.offset_y, false, "OffsetY");
+        applyRoi(config);
 
         if (config.binning != 1) {
             setEnum("BinningHorizontal", "BinningHorizontal" + std::to_string(config.binning),

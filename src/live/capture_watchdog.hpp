@@ -18,8 +18,14 @@ namespace hikquad::live::capture {
 inline constexpr int kIncompleteReconnectRun = 20;
 /// Time without a single complete frame before a soft reconnect is attempted.
 inline constexpr std::int64_t kNoCompleteReconnectNs = 2'000'000'000;  // 2 s
-/// Reconnect backoff ladder in milliseconds: 1 s, 2 s, then 5 s capped.
-inline constexpr int kReconnectBackoffMs[] = {1000, 2000, 5000};
+/// Reconnect backoff ladder in milliseconds: 1 s, 2 s, 5 s, 10 s, then 30 s
+/// capped (09 section P0-B). A link that cannot be recovered by reopening the
+/// device must not be hammered once per second: each reopen also issues a
+/// kernel-level USB reset, which makes a wedged link worse, not better.
+inline constexpr int kReconnectBackoffMs[] = {1000, 2000, 5000, 10000, 30000};
+/// Hard fuse: after this many consecutive reconnects without a single complete
+/// frame the watchdog stops reconnecting and reports the condition instead.
+inline constexpr int kReconnectFuseFailures = 5;
 inline constexpr int kReconnectBackoffSteps =
     static_cast<int>(sizeof(kReconnectBackoffMs) / sizeof(kReconnectBackoffMs[0]));
 
@@ -55,16 +61,21 @@ public:
         last_complete_ns_ = now_ns;
         incomplete_run_ = 0;
         backoff_attempt_ = 0;
+        consecutive_failures_ = 0;
+        fused_ = false;
         last_transport_ = 0;
         last_expected_ = 0;
         last_lost_packets_ = 0;
     }
 
-    /// A complete frame was published: clear the run and the backoff ladder.
+    /// A complete frame was published: clear the run, the backoff ladder and a
+    /// possibly open fuse.
     void onComplete(std::int64_t now_ns) {
         last_complete_ns_ = now_ns;
         incomplete_run_ = 0;
         backoff_attempt_ = 0;
+        consecutive_failures_ = 0;
+        fused_ = false;
         last_transport_ = 0;
         last_expected_ = 0;
         last_lost_packets_ = 0;
@@ -97,6 +108,10 @@ public:
             decision.reconnect = true;
             decision.reason = "no complete frame";
         }
+        if (decision.reconnect && fused_) {
+            decision.reconnect = false;
+            decision.reason = "reconnect fuse open";
+        }
         return decision;
     }
 
@@ -113,13 +128,30 @@ public:
             decision.reconnect = true;
             decision.reason = "no complete frame";
         }
+        if (decision.reconnect && fused_) {
+            decision.reconnect = false;
+            decision.reason = "reconnect fuse open";
+        }
         return decision;
     }
 
     /// Backoff for the reconnect that is about to start (before noteReconnect).
     int backoffMs() const { return reconnectBackoffMs(backoff_attempt_ + 1); }
     int backoffAttempt() const { return backoff_attempt_; }
-    void noteReconnect() { ++backoff_attempt_; }
+    void noteReconnect() {
+        ++backoff_attempt_;
+        if (consecutive_failures_ < kReconnectFuseFailures) {
+            ++consecutive_failures_;
+        }
+        if (consecutive_failures_ >= kReconnectFuseFailures) {
+            fused_ = true;
+        }
+    }
+
+    /// True once kReconnectFuseFailures reconnects in a row produced no complete
+    /// frame: the caller must stop reconnecting and surface the condition.
+    bool fused() const { return fused_; }
+    int consecutiveFailures() const { return consecutive_failures_; }
 
     std::uint64_t incompleteRun() const { return incomplete_run_; }
     std::int64_t lastTransport() const { return static_cast<std::int64_t>(last_transport_); }
@@ -142,6 +174,8 @@ private:
     std::uint64_t last_expected_ = 0;
     std::uint64_t last_lost_packets_ = 0;
     int backoff_attempt_ = 0;
+    int consecutive_failures_ = 0;
+    bool fused_ = false;
 };
 
 }  // namespace hikquad::live::capture
