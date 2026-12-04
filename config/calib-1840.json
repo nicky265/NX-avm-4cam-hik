@@ -1,0 +1,65 @@
+{
+  "camera_count": 4,
+  "device_order": "usb_port",
+  "capture": {
+    "frames": 1,
+    "interval_s": 0.0,
+    "output_dir": "data/calib-1840",
+    "image_format": "png",
+    "save_raw": false,
+    "software_trigger": false
+  },
+  "usb": {
+    "image_node_num": 8,
+    "usb_transfer_ways": 8,
+    "usb_transfer_size": 1048576,
+    "incomplete_frame_retries": 3,
+    "throughput_limit_mode": false,
+    "throughput_limit_mbps": 0.0,
+    "transfer_size": 0,
+    "grab_timeout_ms": 3000,
+    "grab_strategy": "OldestFirst"
+  },
+  "defaults": {
+    "width": 1840,
+    "height": 1840,
+    "offset_x": 616,
+    "offset_y": 104,
+    "pixel_format": "BayerRG8",
+    "adc_bit_depth": "Bits_12",
+    "binning": 1,
+    "decimation": 1,
+    "frame_rate_enable": true,
+    "frame_rate": 20.0,
+    "exposure_us": 15000.0,
+    "exposure_auto": "Off",
+    "gain_db": 10.0,
+    "gain_auto": "Off",
+    "white_balance_auto": "Off",
+    "gamma_enable": false,
+    "trigger_mode": "Off",
+    "trigger_source": "Software",
+    "bayer_conversion_quality": 1,
+    "keep_raw": false
+  },
+  "cameras": [
+    { "role": "cam0", "serial": "DB3391027" },
+    { "role": "cam1", "serial": "DB3391030" },
+    { "role": "cam2", "serial": "DB3391045" },
+    { "role": "cam3", "serial": "DB3391073" }
+  ],
+  "calibration": {
+    "pattern_cols": 8,
+    "pattern_rows": 11,
+    "square_mm": 100.0,
+    "model": "fisheye",
+    "min_views": 10,
+    "max_rms": 1.0
+  },
+  "panorama": {
+    "out_width": 2048,
+    "out_height": 512,
+    "fov_h_deg": 360.0,
+    "blend_sigma_deg": 35.0
+  }
+}
