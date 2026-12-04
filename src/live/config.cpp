@@ -215,8 +215,15 @@ LiveConfig loadLiveConfig(const std::string& path) {
             "output width/height must be positive");
     require(config.source == "camera" || config.source == "replay",
             "source must be camera|replay, got '" + config.source + "'");
-    require(config.stitch_backend == "cpu" || config.stitch_backend == "gpu",
-            "stitch backend must be cpu|gpu, got '" + config.stitch_backend + "'");
+    // "none" is the diagnostic/source-only mode: the calibration/LUT does not
+    // match the camera geometry, so stitching must be skipped explicitly
+    // (e.g. the 1840 production capture config against the 3072 calibration).
+    require(config.stitch_backend == "cpu" || config.stitch_backend == "gpu" ||
+                config.stitch_backend == "none",
+            "stitch backend must be cpu|gpu|none, got '" + config.stitch_backend + "'");
+    require(config.stitch_backend != "none" || config.display.backend == "none",
+            "stitch backend none only supports display backend none, got '" +
+                config.display.backend + "'");
     require(config.display.backend == "none" || config.display.backend == "file" ||
                 config.display.backend == "mjpeg" || config.display.backend == "rtsp" ||
                 config.display.backend == "webrtc",

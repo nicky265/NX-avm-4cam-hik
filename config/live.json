@@ -4,15 +4,20 @@
   "calibration_dir": "../Calibration/2026-12-3_1",
   "lut_dir": "",
   "stitch": {
-    "backend": "cpu",
+    "backend": "none",
     "out_width": 2048,
     "out_height": 512
   },
   "camera": {
     "count": 4,
-    "serials": ["DB3391027", "DB3391030", "DB3391045", "DB3391073"],
-    "width": 3072,
-    "height": 2048,
+    "serials": [
+      "DB3391027",
+      "DB3391030",
+      "DB3391045",
+      "DB3391073"
+    ],
+    "width": 1840,
+    "height": 1840,
     "fps": 20.0,
     "device_tick_hz": 1000000000.0,
     "pixel_format": "BayerRG8",
@@ -25,7 +30,9 @@
     "usb_transfer_ways": 8,
     "usb_transfer_size": 1048576,
     "grab_timeout_ms": 3000,
-    "grab_strategy": "OldestFirst"
+    "grab_strategy": "OldestFirst",
+    "offset_x": 616,
+    "offset_y": 104
   },
   "replay": {
     "dir": "data/replay/live1440",

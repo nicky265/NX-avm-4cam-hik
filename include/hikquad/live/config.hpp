@@ -24,10 +24,10 @@ namespace hikquad::live {
 struct CameraLiveConfig {
     int count = 4;
     std::vector<std::string> serials;  // empty -> USB port order
-    int width = 3072;
-    int height = 2048;
-    int offset_x = 0;
-    int offset_y = 0;
+    int width = 1840;
+    int height = 1840;
+    int offset_x = 616;
+    int offset_y = 104;
     double fps = 20.0;
     /// Device timestamp tick rate used to convert nDevTimeStamp to ns.
     double device_tick_hz = 1.0e9;

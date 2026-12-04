@@ -10,21 +10,43 @@ const char* kRoot = HIK_QUAD_SOURCE_DIR;
 }
 
 void run() {
+    // Default live.json targets the validated 4x1840x1840 capture geometry.
+    // Stitching is disabled there: the frozen 3072 calibration/LUT does not
+    // match a 1840 source, so a silent mismatch must be impossible.
     const std::string path = std::string(kRoot) + "/config/live.json";
     hikquad::live::LiveConfig config = hikquad::live::loadLiveConfig(path);
-    CHECK(config.camera.width == 3072);
-    CHECK(config.camera.height == 2048);
+    CHECK(config.camera.width == 1840);
+    CHECK(config.camera.height == 1840);
+    CHECK(config.camera.offset_x == 616);
+    CHECK(config.camera.offset_y == 104);
     CHECK(config.camera.fps == 20.0);
     CHECK(config.camera.count == 4);
-    CHECK(config.out_width == 2048);
-    CHECK(config.out_height == 512);
-    CHECK(config.stitch_backend == "cpu");
-    CHECK(config.replay.dir == "data/replay/live1440");
-    CHECK(config.display.width == config.out_width);
-    CHECK(config.display.height == config.out_height);
+    CHECK(config.stitch_backend == "none");
+    CHECK(config.display.backend == "none");
 
-    // The real calibration/LUT must validate against the frozen config.
-    hikquad::live::validateLiveConfig(config);
+    // Code defaults must follow the validated production geometry.
+    const hikquad::live::CameraLiveConfig defaults;
+    CHECK(defaults.width == 1840);
+    CHECK(defaults.height == 1840);
+    CHECK(defaults.offset_x == 616);
+    CHECK(defaults.offset_y == 104);
+
+    // The 3072 stitch config keeps the frozen calibration/LUT and must validate.
+    const std::string stitch_path = std::string(kRoot) + "/config/live-3072-stitch.json";
+    hikquad::live::LiveConfig stitch = hikquad::live::loadLiveConfig(stitch_path);
+    CHECK(stitch.camera.width == 3072);
+    CHECK(stitch.camera.height == 2048);
+    CHECK(stitch.camera.offset_x == 0);
+    CHECK(stitch.camera.offset_y == 0);
+    CHECK(stitch.camera.fps == 20.0);
+    CHECK(stitch.stitch_backend == "cpu");
+    CHECK(stitch.out_width == 2048);
+    CHECK(stitch.out_height == 512);
+    CHECK(stitch.display.width == stitch.out_width);
+    CHECK(stitch.display.height == stitch.out_height);
+
+    // The real calibration/LUT must validate against the frozen stitch config.
+    hikquad::live::validateLiveConfig(stitch);
 
     // P0 regression: config/default.json must request the calibrated geometry.
     const hikquad::AppConfig app =
@@ -36,13 +58,20 @@ void run() {
     CHECK(app.array.cameras[0].frame_rate == 20.0);
 
     // A 1440 config must fail loudly against the 3072 calibration set.
-    hikquad::live::LiveConfig wrong = config;
+    hikquad::live::LiveConfig wrong = stitch;
     wrong.camera.width = 1440;
     wrong.camera.height = 1080;
     CHECK_THROWS_WITH(hikquad::live::validateLiveConfig(wrong), "mismatch");
 
+    // A 1840 source with stitching enabled must fail the same way: no silent
+    // use of the 3072 LUT with a 1840 camera geometry.
+    hikquad::live::LiveConfig wrong_1840 = stitch;
+    wrong_1840.camera.width = config.camera.width;
+    wrong_1840.camera.height = config.camera.height;
+    CHECK_THROWS_WITH(hikquad::live::validateLiveConfig(wrong_1840), "mismatch");
+
     // A LUT built for another output size must fail loudly too.
-    hikquad::live::LiveConfig wrong_out = config;
+    hikquad::live::LiveConfig wrong_out = stitch;
     wrong_out.out_width = 1024;
     wrong_out.out_height = 256;
     CHECK_THROWS_WITH(hikquad::live::validateLiveConfig(wrong_out), "but output is");
