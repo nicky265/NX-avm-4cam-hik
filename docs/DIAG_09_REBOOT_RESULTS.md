@@ -194,8 +194,8 @@ cold5 的 13.93 fps 说明"冷启动落在坏链路"不是偶发到可以忽略�
 
 1. 每次尝试先对 `2-1.1..2-1.4` 写 `authorized 0→1` 重新枚举，等 4 路 `lsusb` 就绪后再 settle 10 s；
 2. 启动唯一的 600 s 采集会话（`hik_quad_live --config config/live.json --stitch none --display none --stats-csv ...`）；
-3. 在前 60 s 内每 5 s 检查 1 Hz CSV 与日志：若 CSV 还没有帧、fps<18、或日志里已出现任何 mid-run incomplete → 判定"热身坏"，`SIGTERM` 掉本次、重新枚举、重试（最多 3 次）；
-4. 热身通过后一直等到进程自然退出，用 `[summary]` 判收：fps≥19.5 且 mid-run incomplete=0 才算 PASS；否则保留全部证据并退出码 2（不无限重试）。
+3. 在前 60 s 内每 5 s 检查 1 Hz CSV 与日志：若 CSV 还没有帧、fps<18、或日志里已出现任何 mid-run incomplete → 判定"热身坏"，`SIGTERM` 掉本次、重新枚举、重试（`--attempts`，默认 4 次）；
+4. 热身通过后一直等到进程自然退出，用 `[summary]` 判收：默认 fps≥19.5 且 mid-run incomplete≤0.1%（工程口径，exit 0）；`--strict` 时要求 incomplete=0，可配 `--full-retries N` 整轮重跑；都不满足则保留证据并退出码 2（不无限重试）。
 
 细节：`incomplete` 统计排除最后 1.5 s —— 时长到点后 app 释放两个在途 buffer，SDK 会把它们记成截断（5 s 探测里恒为 2 条，600 s 运行里通常为 0 条，属关闭伪影，不是链路质量信号）。脚本由调用方包在 `with_cameras.sh` 的 flock 内运行，自身不嵌套取锁。
 
@@ -203,10 +203,11 @@ cold5 的 13.93 fps 说明"冷启动落在坏链路"不是偶发到可以忽略�
 
 ```bash
 timeout 900 scripts/with_cameras.sh scripts/live_1840_guard.sh --duration 600
-# 可选：--warm 60 --attempts 3 --fps-min 19.5 --config config/live.json --out DIR
+# 可选：--warm 60 --attempts 4 --fps-min 19.5 --config config/live.json --out DIR
+# 严格 0 incomplete：加 --strict（可再配 --full-retries 2）
 ```
 
-退出码：0 = 达标；2 = 3 次尝试内没拿到达标长跑（或长跑失败）；3 = 用法/环境错误。
+退出码：0 = 接受口径达标（严格 0，或默认工程 ≤0.1%）；2 = 尝试预算内未达接受口径；3 = 用法/环境错误。
 
 ### 10.2 三次护栏 10min 结果（`data/diag09/guard2-cold{1,2,3}/`）
 
@@ -214,14 +215,14 @@ timeout 900 scripts/with_cameras.sh scripts/live_1840_guard.sh --duration 600
 |---|---|---|---|
 | #1 | attempt1 warm-bad（60 s 内 7 条 incomplete，`transport=776980/3385600`）；attempt2 warm-bad（1 条，`760596/3385600`）；attempt3 热身干净 | **11999 帧 / 19.99 fps / incomplete=0 / pairs_failed=0** | ✅ PASS |
 | #2 | attempt1 热身干净，一次通过 | **11999 帧 / 20.00 fps / incomplete=0 / pairs_failed=0** | ✅ PASS |
-| #3 | attempt1 热身干净，但长跑后段（10:52–10:54，第 7–10 分钟）出现 6 条 mid-run 截断（`744212/3385600`、`760596/3385600`×5、`776980/3385600`） | 11993 帧 / **19.98 fps** / **incomplete=6** / pairs_failed=0 | ❌ FAIL（仅 incomplete 不达标） |
+| #3 | attempt1 热身干净，但长跑后段（10:52–10:54，第 7–10 分钟）出现 6 条 mid-run 截断（`744212/3385600`、`760596/3385600`×5、`776980/3385600`） | 11993 帧 / **19.98 fps** / **incomplete=6** / pairs_failed=0 | ✅ 工程档 PASS（6/11993=0.05% ≤0.1%）；严格档 FAIL（仅 incomplete 非 0） |
 
-**失败率统计（本次 09 §6 验收口径）**：护栏 3 次 × 10 min → **2/3 达标**；首次尝试热身通过率 2/3（#1 的两次热身坏被护栏拦下并成功重试）；出现"开局坏链路"的比例在全部尝试中约 3/8（cold5 + guard2-cold1 的两次 + v1 探测长跑），"长跑后段零星截断"占 1/3（guard2-cold3，6/12000 = 0.05%）。
+**失败率统计（本次 09 §6 验收口径）**：护栏 3 次 × 10 min → **严格 0 incomplete 为 2/3；工程档 ≤0.1% 为 3/3**；首次尝试热身通过率 2/3（#1 的两次热身坏被护栏拦下并成功重试）；出现"开局坏链路"的比例在全部尝试中约 3/8（cold5 + guard2-cold1 的两次 + v1 探测长跑），"长跑后段零星截断"占 1/3（guard2-cold3，6/12000 = 0.05%）。
 
 结论：**"探测失败后重枚举最多 N 次"能修掉开局坏链路，但修不掉长跑后段的零星截断**——护栏的 60 s 热身窗口看不到第 7 分钟才出现的 6 条截断。271 MB/s 工况下 0 incomplete 的 10 min 是"大概率"而不是"保证"。
 
 ### 10.3 最终建议
 
-1. **继续 1840 + 护栏**，但把验收口径分成两档：`fps≥19.5 且 incomplete=0` 为理想档；`fps≥19.5 且 incomplete≤0.1%（≤12/12000）` 为工程可接受档（本次 3 次里 3/3 满足后者）。若坚持 0 incomplete，则需要在长跑失败时整轮重跑（时间成本 10 min/次，且成功率约 2/3，护栏当前未实现"整轮重试"）。
-2. **对稳定性/无人值守场景，生产默认仍是 1760×1176**（247 MB/s；本次所有 1760/1440 对照与 60 s/10 min 运行均 0 截断），1840 作为"已验证可达的上限配置"，由护栏做启动把关。
+1. **决定（2026-12-04 10:57，用户选 1）**：接受工程口径 `fps≥19.5 且 incomplete≤0.1%（≤12/12000）`，**`config/live.json` 默认 1840×1840@20**，启动由护栏把关。护栏默认即按该口径判收（工程档 exit 0）；需要严格 0 时显式 `--strict`（可配 `--full-retries N` 整轮重跑）。本次 3 次 10 min 在工程口径下 3/3 满足。
+2. **降级方案（已实测）**：对稳定性/无人值守优先场景，可切 1760×1176（247 MB/s；本次所有 1760/1440 对照与 60 s/10 min 运行均 0 截断）或 1440×1440（165 MB/s）；1840 作为"已验证可达的上限配置"。切换只需改 `config/live.json` 的 camera 段，不需要改代码。
 3. 不建议为了过测而放宽 incomplete 统计（关闭看门狗/忽略截断）；本文档所有降级与口径都显式写明。

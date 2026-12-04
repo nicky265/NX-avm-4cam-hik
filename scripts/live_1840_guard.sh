@@ -20,9 +20,13 @@
 #
 #   timeout 900 scripts/with_cameras.sh scripts/live_1840_guard.sh --duration 600
 #
-# Exit codes: 0 = capture met fps>=--fps-min and incomplete=0
-#             2 = could not get a good warm start within --attempts, or capture failed
+# Exit codes: 0 = accepted pass (incomplete=0, or <=0.1% unless --strict)
+#             2 = fail (no accepted run within the budget)
 #             3 = usage / environment error
+#
+# 2026-12-04 decision (user chose option 1): the default acceptance is
+# fps >= 19.5 AND incomplete <= 0.1% of frames (<=12/12000). Pass --strict to
+# require incomplete == 0 and --full-retries N to re-run whole 600 s sessions.
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,7 +34,9 @@ cd "$ROOT"
 
 DURATION=600
 WARM_SECONDS=60
-ATTEMPTS=3
+ATTEMPTS=4
+FULL_RETRIES=0
+STRICT=0
 CONFIG="config/live.json"
 BUILD_DIR="build-09-a"
 OUT_DIR=""
@@ -45,7 +51,9 @@ usage: scripts/live_1840_guard.sh [options]
 
   --duration SECONDS   capture length (default: 600)
   --warm SECONDS       warm-start window inspected inside the run (default: 60)
-  --attempts N         re-enumeration + run attempts (default: 3)
+  --attempts N         hard cap on capture starts, warm-bad + full runs (default: 4)
+  --full-retries N     full re-runs after a warm-good but non-strict run (default: 0)
+  --strict             require incomplete == 0 (default accepts <=0.1% of frames)
   --fps-min FPS        whole-run acceptance fps (default: 19.5)
   --config PATH        live config (default: config/live.json)
   --build-dir PATH     build directory (default: build-09-a)
@@ -63,6 +71,8 @@ while [ $# -gt 0 ]; do
         --duration) DURATION="${2:?}"; shift 2 ;;
         --warm|--probe) WARM_SECONDS="${2:?}"; shift 2 ;;
         --attempts) ATTEMPTS="${2:?}"; shift 2 ;;
+        --full-retries) FULL_RETRIES="${2:?}"; shift 2 ;;
+        --strict) STRICT=1; shift ;;
         --fps-min) FPS_MIN="${2:?}"; shift 2 ;;
         --config) CONFIG="${2:?}"; shift 2 ;;
         --build-dir) BUILD_DIR="${2:?}"; shift 2 ;;
@@ -205,9 +215,11 @@ cat /proc/loadavg > "$OUT_DIR/loadavg.txt" 2>/dev/null || true
 lsusb -t > "$OUT_DIR/lsusb-t.txt" 2>/dev/null || true
 sudo -n dmesg 2>/dev/null | wc -l > "$OUT_DIR/dmesg-mark.txt" || true
 
+ENGINEERING_ONLY=0
+full_retries=0
 attempt=1
 while [ "$attempt" -le "$ATTEMPTS" ]; do
-    log "attempt $attempt/$ATTEMPTS: re-enumerate, then ${DURATION}s capture (warm check first ${WARM_SECONDS}s)"
+    log "attempt $attempt/$ATTEMPTS: re-enumerate, then ${DURATION}s capture (warm check first ${WARM_SECONDS}s; full_retries=${full_retries}/${FULL_RETRIES})"
     re_enumerate || log "warning: re-enumeration reported a problem; trying anyway"
 
     log_file="$OUT_DIR/run-$attempt.log"
@@ -230,7 +242,6 @@ while [ "$attempt" -le "$ATTEMPTS" ]; do
         log "attempt $attempt: warm start OK (fps=$(tail -1 "$csv_file" | awk -F, '{print $3}'), incomplete=0); waiting for the full run"
     fi
 
-    # Wait for the capture process (it self-exits after --duration).
     wait "$child"
     rc=$?
     date -Is > "$OUT_DIR/run-$attempt.end.txt"
@@ -242,18 +253,43 @@ while [ "$attempt" -le "$ATTEMPTS" ]; do
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "attempt-$attempt" "$fps" "$frames" "$incomplete" "$raw" "$rc" >> "$OUT_DIR/attempts.tsv"
     log "attempt $attempt result: fps=$fps frames=$frames incomplete=$incomplete raw_incomplete=$raw rc=$rc"
 
-    if [ "$rc" -ne 0 ]; then
-        log "attempt $attempt: capture exited rc=$rc (log kept: $log_file); retrying"
+    strict=0
+    if [ "$rc" -eq 0 ] && awk -v f="$fps" -v m="$FPS_MIN" 'BEGIN { exit !(f >= m) }' && [ "${incomplete:-0}" -eq 0 ]; then
+        strict=1
+    fi
+    engineering=0
+    if [ "$rc" -eq 0 ] && awk -v f="$fps" -v m="$FPS_MIN" 'BEGIN { exit !(f >= m) }' && [ "${incomplete:-0}" -gt 0 ]; then
+        # 0.1% of the frames of this run (600 s -> 12 of 12000).
+        if awk -v i="$incomplete" -v f="$frames" 'BEGIN { exit !(f > 0 && i <= f / 1000.0) }'; then
+            engineering=1
+        fi
+    fi
+
+    if [ "$strict" -eq 1 ]; then
+        log "PASS (strict): ${DURATION}s capture fps=$fps >= $FPS_MIN, incomplete=0"
+        exit 0
+    fi
+
+    if [ "$engineering" -eq 1 ] && [ "$STRICT" -eq 0 ]; then
+        log "PASS (engineering <=0.1%): ${DURATION}s capture fps=$fps >= $FPS_MIN, incomplete=$incomplete/$frames"
+        exit 0
+    fi
+
+    log "attempt $attempt: not accepted (fps=$fps incomplete=$incomplete rc=$rc engineering=$engineering strict=$STRICT); evidence kept: $log_file $csv_file"
+    if [ "$full_retries" -lt "$FULL_RETRIES" ] && [ "$attempt" -lt "$ATTEMPTS" ]; then
+        full_retries=$((full_retries + 1))
+        [ "$engineering" -eq 1 ] && ENGINEERING_ONLY=1
+        log "attempt $attempt: re-enumerating and re-running the full ${DURATION}s capture (full retry $full_retries/$FULL_RETRIES)"
         attempt=$((attempt + 1))
         continue
     fi
-    if awk -v f="$fps" -v m="$FPS_MIN" 'BEGIN { exit !(f >= m) }' && [ "${incomplete:-0}" -eq 0 ]; then
-        log "PASS: ${DURATION}s capture fps=$fps >= $FPS_MIN, incomplete=0"
-        exit 0
-    fi
-    log "FAIL: ${DURATION}s capture fps=$fps incomplete=$incomplete below acceptance (log kept: $log_file)"
-    exit 2
+    [ "$engineering" -eq 1 ] && ENGINEERING_ONLY=1
+    break
 done
 
-log "FAIL: no good capture within $ATTEMPTS attempts; logs kept in $OUT_DIR"
+if [ "$ENGINEERING_ONLY" -eq 1 ]; then
+    log "FAIL (--strict): best run had fps >= $FPS_MIN but incomplete > 0; no 0-incomplete run in the budget"
+    exit 2
+fi
+log "FAIL: no accepted run within $ATTEMPTS attempts ($FULL_RETRIES full retries); logs kept in $OUT_DIR"
 exit 2

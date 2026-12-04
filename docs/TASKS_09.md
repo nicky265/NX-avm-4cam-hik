@@ -67,3 +67,12 @@ Lead 只调度/评审/汇总/提交；所有实现与真机测试由子代理完
 - **B stats-health：完成**，提交 `8092e07`。每相机 `cameras[]` + 全局 `health{state,reasons}` 进 `/status` 与 CSV（25→50 列，旧列不变）；`test_stats` 6/6；真机诊断路径待 A 修好后验证。
 - **A live-diag：进行中**。已实现 ROI 复位（`Camera::applyRoi`，先 offset 0 → 尺寸 → 目标 offset，失败回退 1440×1080）；`config/live-09-1840.json`；正在跑 180s/10min 单变量 A/B。首轮 10min raw 1840 结果 11283/12000 帧、18.8fps、29 超时、83 incomplete（较 09 的 6200 帧明显改善，但仍未达 ≥19.5fps/0 incomplete），根因与修复未定稿。
 - 下一步：A 交根因/修复报告后，Lead 用 C 的 harness 复跑 10min + 3 冷启动；再决定 1840 是否可用或降级 1760×1176/1440×1440；最后写 `docs/RESULTS_09.md`。
+
+## 进度（2026-12-04 10:57，收尾）
+
+- **A live-diag：完成**。修复 ROI 顺序（`Camera::applyRoi`：offset 0 → 尺寸 → 目标 offset，失败回退 1440/0）、看门狗指数退避 + 5 次熔断、live 抓帧零拷贝/两阶段启动、1840 配置；提交 `b54111c`、`750ad66`、`73feb7d`。
+- **重启后验收**：4×1840×1840@20 无护栏 3 次 10min → 严格 2/3（cold5 开局坏链路 13.93fps）；加护栏 3 次 10min → 严格 0 incomplete 2/3，工程 ≤0.1% **3/3**（#1 两次热身坏被自动重枚举修复；#3 后段 6/11993=0.05%）。
+- **根因**：主机侧 USB3 链路训练/PHY 均衡在 271MB/s 边缘抽到坏状态；截断固定为 payload 的 22–25%、`lost_packets=0`；1760/1440 不受影响。重新枚举可恢复；xHCI unbind 会因 Falcon 固件不可重载导致 USB 全掉（已列为红线）。
+- **决定（用户选 1）**：接受工程口径 `fps≥19.5 且 incomplete≤0.1%`，**默认 1840**（`config/live.json` 1840×1840 offset(616,104)，stitch none；3072 拼接保留 `config/live-3072-stitch.json`）；护栏默认按工程口径判收，`--strict` 要求 0；降级方案 1760×1176 / 1440×1440 已实测 0 截断。
+- **B/C**：stats-health 提交 `8092e07`；长测 harness 提交 `224081d`。
+- 报告：`docs/DIAG_09_LIVE_VS_CAPTURE.md`（根因/事故）、`docs/DIAG_09_REBOOT_RESULTS.md`（重启后验收/护栏/决定）。**09 收尾完成**。
