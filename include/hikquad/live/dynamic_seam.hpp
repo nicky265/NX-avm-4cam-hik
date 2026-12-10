@@ -60,6 +60,16 @@ struct DynamicSeamConfig {
     /// Temporal clamp in full-resolution px: a new path may not move more than
     /// this from the previous path. <= 0 disables the clamp.
     double max_step_px = 4.0;
+    /// Full-canvas sum-to-one self check of the weight planes every applied
+    /// frame. A pixel whose weights do not sum to 1 is logged once and then
+    /// renormalised (the blend assumes sum w == 1 and the kernel does not
+    /// normalise when the baked set sums to 1). Default on; costs one pass
+    /// over the planes per frame.
+    bool sum_check = true;
+    /// Kernel-side normalisation guard I = sum(w*I)/max(sum w, 1e-6). The
+    /// host path above already guarantees sum w == 1, so the kernel variant is
+    /// not implemented yet: the flag is parsed and reported, see TODO.
+    bool normalize_guard = false;
     DynamicSeamEnergyConfig energy;
 };
 

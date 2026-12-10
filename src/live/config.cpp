@@ -263,6 +263,8 @@ LiveConfig loadLiveConfig(const std::string& path) {
             ds.lambda = numberOr(dynamic, "lambda", ds.lambda);
             ds.kappa = numberOr(dynamic, "kappa", ds.kappa);
             ds.max_step_px = numberOr(dynamic, "max_step_px", ds.max_step_px);
+            ds.sum_check = boolOr(dynamic, "sum_check", ds.sum_check);
+            ds.normalize_guard = boolOr(dynamic, "normalize_guard", ds.normalize_guard);
             const cv::FileNode energy = dynamic["energy"];
             if (!energy.isNone()) {
                 ds.energy.w_color = numberOr(energy, "w_color", ds.energy.w_color);
@@ -428,6 +430,12 @@ LiveConfig loadLiveConfig(const std::string& path) {
                 "stitch.dynamic_seam.kappa must be >= 0");
         require(std::isfinite(ds.max_step_px),
                 "stitch.dynamic_seam.max_step_px must be finite");
+        if (ds.normalize_guard) {
+            (void)hikquad::live::dynamicSeamWarnOnce(
+                "stitch.dynamic_seam.normalize_guard is parsed but the kernel-side "
+                "normalisation is not implemented yet; sum_check normalises on the "
+                "host planes instead");
+        }
         const double weight_sum =
             ds.energy.w_color + ds.energy.w_grad + ds.energy.w_disparity;
         require(std::isfinite(weight_sum) && weight_sum > 0.0,

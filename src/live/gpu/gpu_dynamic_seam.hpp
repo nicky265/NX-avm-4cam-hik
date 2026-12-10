@@ -157,9 +157,16 @@ private:
     float* d_planes_[kMaxCameras * 2] = {};
     int buf_ = 0;
     int applied_buffer_ = -1;
-    std::uint8_t* staging_ = nullptr;  // pinned, camera_count strips
+    // Pinned staging slots for the async band upload. One slot per queued
+    // (seam, camera, chunk) copy: a shared strip made the copy of chunk k+1
+    // overwrite chunk k while the DMA was still reading it, which published
+    // the neighbour seam's feather ramp and blacked out the seam column.
+    std::uint8_t* staging_ = nullptr;
     std::size_t staging_row_bytes_ = 0;
+    std::size_t staging_bytes_ = 0;  // one slot
     int staging_cols_ = 0;
+    int upload_slots_ = 0;
+    bool staging_in_use_ = false;
 
     float* static_planes_[kMaxCameras] = {};
 
@@ -172,7 +179,19 @@ private:
     bool events_ready_ = false;
 
     int solved_frames_ = 0;
+    int applied_frames_ = 0;
     int fallback_count_ = 0;
+    // Diagnostics (printed every 10 applied frames, see apply()).
+    cv::Mat sum_plane_;
+    bool sum_warned_ = false;
+    int diag_unpaired_cols_ = 0;
+    int diag_unpaired_core_px_ = 0;
+    float diag_sum_check_ms_ = 0.0F;
+    int diag_sum_bad_frames_ = 0;
+    int diag_path_min_ = 0;
+    int diag_path_max_ = 0;
+    float diag_sumw_min_ = 1.0F;
+    float diag_sumw_max_ = 1.0F;
     SeamStageTimers timers_;
     std::vector<SeamPath> filtered_;
 };
