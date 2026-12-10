@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "hikquad/live/adaptive_feather.hpp"
+#include "hikquad/live/auto_exposure.hpp"
 #include "hikquad/live/display.hpp"
 #include "hikquad/live/frame_source.hpp"
 #include "hikquad/live/stats.hpp"
@@ -59,8 +61,28 @@ struct LiveConfig {
     int out_width = 2048;
     int out_height = 512;
     std::string stitch_backend = "cpu";  // cpu|gpu
+    /// stitch.allow_invalid_weight_map: downgrade "weight > 0 but map == -1"
+    /// from a startup error to "zero those weights and renormalize".
+    bool allow_invalid_weight_map = false;
+    /// stitch.adaptive_feather: while the rack moves, switch the seam weights
+    /// from the rest set (weight.bin, N=16) to a wider motion set
+    /// (weight_motion.bin, N=32). Disabled by default: with enabled=false the
+    /// engines load exactly one weight set and behave as before.
+    AdaptiveFeatherConfig adaptive_feather;
+    /// sync.max_skew_ms / sync.max_age_ms: allowed spread of exposure midpoints
+    /// inside one frame set, and how stale a set may be. Free-run cameras only
+    /// pair when the window covers their phase spread, so these must match the
+    /// capture frame rate (defaults keep the P1 values).
+    double sync_max_skew_ms = 50.0;
+    /// true when sync.max_skew_ms was present in the JSON (the app derives the
+    /// stats watchdog skew threshold from it only in that case).
+    bool sync_max_skew_configured = false;
+    double sync_max_age_ms = 500.0;
 
     CameraLiveConfig camera;
+    /// Global master/slave software AE (auto_exposure{} block). Disabled by
+    /// default: when enabled is false the pipeline behaves exactly as before.
+    AutoExposureConfig auto_exposure;
     ReplaySourceOptions replay;
     GpuLiveConfig gpu;
     DisplaySinkConfig display;

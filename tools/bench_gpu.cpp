@@ -795,7 +795,7 @@ int runMicroBench(const Options& options, const std::vector<cv::Mat>& images, in
             const CamPlan& plan = plans[static_cast<std::size_t>(camera)];
             (void)hikquad::live::gpu::launchDemosaic(d_bayer, width, height, width, d_image,
                                                      image_pitch, plan.x0, plan.y0, plan.roi_w,
-                                                     plan.roi_h, 0, stream);
+                                                     plan.roi_h, 0, nullptr, stream);
         }
     });
     result.bytes = static_cast<double>(bayer_bytes * 5);  // 1 B read + 4 B write per ROI pixel
@@ -806,7 +806,7 @@ int runMicroBench(const Options& options, const std::vector<cv::Mat>& images, in
             const CamPlan& plan = plans[static_cast<std::size_t>(camera)];
             (void)hikquad::live::gpu::launchBgrToBgrx(d_stage, stage_pitch, d_image, image_pitch,
                                                       plan.x0, plan.y0, plan.roi_w, plan.roi_h,
-                                                      plan.x0, stream);
+                                                      plan.x0, nullptr, stream);
         }
     });
     result.bytes = static_cast<double>(bayer_bytes * 7);  // 3 B read + 4 B write per ROI pixel
@@ -847,7 +847,7 @@ int runMicroBench(const Options& options, const std::vector<cv::Mat>& images, in
                                   cudaMemcpyHostToDevice, stream);
             (void)hikquad::live::gpu::launchDemosaic(d_bayer, width, height, width, d_image,
                                                      image_pitch, plan.x0, plan.y0, plan.roi_w,
-                                                     plan.roi_h, 0, stream);
+                                                     plan.roi_h, 0, nullptr, stream);
         }
         (void)hikquad::live::gpu::launchFusedRemapBlend(d_cams, camera_count, out_w, out_h,
                                                         width, height, true, nullptr, d_out,
@@ -896,7 +896,7 @@ int runMicroBench(const Options& options, const std::vector<cv::Mat>& images, in
                                   cudaMemcpyHostToDevice, stream);
             (void)hikquad::live::gpu::launchBgrToBgrx(d_stage, stage_pitch, d_image, image_pitch,
                                                       plan.x0, plan.y0, plan.roi_w, plan.roi_h,
-                                                      plan.x0, stream);
+                                                      plan.x0, nullptr, stream);
         }
         (void)hikquad::live::gpu::launchFusedRemapBlend(d_cams, camera_count, out_w, out_h,
                                                         width, height, true, nullptr, d_out,

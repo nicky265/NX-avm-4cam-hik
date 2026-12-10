@@ -17,6 +17,8 @@
 
 #include <opencv2/core.hpp>
 
+#include "hikquad/live/frame.hpp"
+
 namespace hikquad::live {
 
 struct DisplaySinkConfig {
@@ -29,6 +31,12 @@ struct DisplaySinkConfig {
     int port = 8080;
     int bitrate_bps = 6000000;
     bool verbose = false;
+    // Per-camera preview feeds served by MjpegSink as /cam/<i> (multipart)
+    // and /cam/<i>.jpg (single frame). The sink only encodes while a preview
+    // client is connected, so the default deployment pays nothing for them.
+    int camera_stream_fps = 5;
+    int camera_stream_max_width = 920;  // downscale target; 0 = native size
+    int camera_stream_quality = 75;
 };
 
 struct DisplaySinkStats {
@@ -47,6 +55,17 @@ public:
     /// Non-blocking. Returns true when the frame was accepted (possibly
     /// replacing a pending older frame, reported via *dropped).
     virtual bool push(const cv::Mat& bgr, bool* dropped, std::string* error) = 0;
+    /// Optional per-camera preview feed. `raw` is the native camera frame
+    /// (Bayer/Mono/BGR per `format`); sinks that cannot expose previews ignore
+    /// it. Non-blocking: the sink keeps (clones) the latest frame per camera.
+    virtual void pushCamera(int index, const cv::Mat& raw, PixelFormat format) {
+        (void)index;
+        (void)raw;
+        (void)format;
+    }
+    /// True while at least one per-camera preview client is connected, so the
+    /// app can skip pushCamera() entirely when nobody watches the raw views.
+    virtual bool cameraStreamsWanted() const { return false; }
     virtual void stop() = 0;
     virtual DisplaySinkStats stats() const = 0;
 };
@@ -88,6 +107,8 @@ public:
     std::string name() const override;
     bool start(const DisplaySinkConfig& config, std::string* error) override;
     bool push(const cv::Mat& bgr, bool* dropped, std::string* error) override;
+    void pushCamera(int index, const cv::Mat& raw, PixelFormat format) override;
+    bool cameraStreamsWanted() const override;
     void stop() override;
     DisplaySinkStats stats() const override;
 

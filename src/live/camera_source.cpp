@@ -14,9 +14,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <fstream>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <opencv2/imgproc.hpp>
@@ -32,6 +35,7 @@
 #include "camera_source_diagnostics.hpp"
 #include "capture_time.hpp"
 #include "capture_watchdog.hpp"
+#include "hikquad/live/auto_exposure.hpp"
 #include "hikquad/live/config.hpp"
 #include "hikquad/live/frame.hpp"
 #include "hikquad/log.hpp"
@@ -215,6 +219,43 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
     bool running = false;
     std::uint64_t set_index = 0;
     std::string label;
+
+    // ---------------------------------------------------------------------
+    // Global master/slave software AE (auto_exposure{}). The control thread
+    // measures the master camera once per update_interval_ms and writes the
+    // same exposure/gain to every camera; see src/live/auto_exposure.cpp.
+    // ---------------------------------------------------------------------
+    AutoExposureConfig ae_config;
+    AutoExposureController ae;
+    bool ae_enabled = false;     ///< enabled in config AND probe succeeded
+    std::thread ae_thread;
+    std::mutex ae_mutex;
+    std::condition_variable ae_cv;
+    std::atomic<bool> ae_stop{false};
+    std::uint64_t ae_ticks = 0;
+    std::uint64_t ae_writes = 0;
+    std::uint64_t ae_skips = 0;
+    std::uint64_t ae_consecutive_failures = 0;
+    std::uint64_t ae_last_sequence = 0;
+    std::uint64_t ae_published_last = 0;
+    double ae_last_write_ms = 0.0;
+    bool ae_logged_asleep = false;
+    bool ae_logged_locked = false;
+    // Previous frames for the motion scalar (same 1/8 gray MAD as
+    // stitch.adaptive_feather via MotionFeatherGate::frameDifference).
+    std::vector<cv::Mat> ae_prev_motion_raw;
+    double ae_last_motion = 0.0;
+    // AE's own exposure step changes frame brightness, which looks like motion
+    // to the frame-difference metric. Ignore the scalar for the first few ticks
+    // after an apply so the controller never mistakes its own actuation for a
+    // moving rack (the inverse -- a real rack moving during those 3 ticks -- is
+    // harmless: the cap is already at its lowest, and PI keeps it there).
+    static constexpr int kMotionEpisodeTicks = 3;
+    int ae_motion_skip_ticks = 0;
+    double ae_last_fps = 0.0;
+    std::chrono::steady_clock::time_point ae_started{};
+    std::chrono::steady_clock::time_point ae_frames_time{};
+    std::unique_ptr<std::ofstream> ae_csv;
 
     // Optional software-trigger barrier (default off): all capture threads meet,
     // the last one triggers every camera, then all grab. TriggerDelay values are
@@ -550,6 +591,7 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
 
     void configure(const CameraLiveConfig& live, const FrameSourceConfig& source) {
         config = live;
+        ae = AutoExposureController(ae_config);
         source_config = source;
         count = source.camera_count;
         if (count <= 0) {
@@ -625,6 +667,459 @@ struct CameraFrameSource::Impl : DiagnosticsSink {
         out.drop_reason.clear();
     }
 
+    int aeMasterIndex() const {
+        if (channels.empty()) {
+            return -1;
+        }
+        return std::clamp(ae_config.master_index, 0, static_cast<int>(channels.size()) - 1);
+    }
+
+    static bool aeFrameStale(const Frame& frame, double stale_ms) {
+        if (!frame.complete || frame.raw.empty() || frame.host_time_ns <= 0) {
+            return true;
+        }
+        const std::int64_t age_ns = systemNowNs() - frame.host_time_ns;
+        return age_ns < 0 || age_ns > static_cast<std::int64_t>(stale_ms * 1.0e6);
+    }
+
+    /// Verify once, with the streams already running, that this camera accepts
+    /// an ExposureTime/Gain write while streaming. Without this the first AE
+    /// update would be the experiment; a MV_E_GC_ACCESS rejection here is the
+    /// signal that runtime AE is impossible and the run must stop cleanly.
+    bool probeAeWritable() {
+        const int index = aeMasterIndex();
+        if (index < 0) {
+            return false;
+        }
+        hikquad::Camera& camera = channels[static_cast<std::size_t>(index)]->camera;
+        double exposure = 0.0;
+        double gain = 0.0;
+        if (!camera.readExposureTime(&exposure) || !camera.readGain(&gain)) {
+            HIKQUAD_LOG(Error) << "AE: cannot read master ExposureTime/Gain; AE disabled";
+            return false;
+        }
+        const double probe_exposure =
+            std::clamp(exposure, ae_config.exposure_min_us, ae_config.exposure_max_us);
+        if (!camera.setExposureTime(probe_exposure)) {
+            HIKQUAD_LOG(Error)
+                << "AE: camera rejected a runtime ExposureTime write while streaming."
+                << " MV_E_GC_ACCESS means the GenICam node is not writable in this state.";
+            return false;
+        }
+        double readback = 0.0;
+        if (!camera.readExposureTime(&readback) || std::fabs(readback - probe_exposure) > 1.0) {
+            HIKQUAD_LOG(Error) << "AE: ExposureTime readback mismatch after write (asked "
+                               << probe_exposure << " us, read " << readback
+                               << " us); AE disabled";
+            return false;
+        }
+        if (!camera.setGain(gain)) {
+            HIKQUAD_LOG(Error)
+                << "AE: camera rejected a runtime Gain write while streaming; AE disabled";
+            return false;
+        }
+        HIKQUAD_LOG(Info) << "AE: runtime exposure/gain writes accepted while streaming ("
+                          << probe_exposure << " us / " << gain << " dB); master=cam" << index;
+        return true;
+    }
+
+    void startAeThread() {
+        ae_enabled = true;
+        if (ae_config.mode == "oneshot" && ae_config.motion_aware) {
+            HIKQUAD_LOG(Warn)
+                << "AE: auto_exposure.motion_aware is ignored in oneshot mode"
+                << " (the exposure/gain pair is frozen after the first lock)";
+            ae_config.motion_aware = false;
+        }
+        ae_stop.store(false);
+        ae_ticks = 0;
+        ae_writes = 0;
+        ae_skips = 0;
+        ae_consecutive_failures = 0;
+        ae_last_sequence = 0;
+        ae_last_write_ms = 0.0;
+        ae_last_fps = 0.0;
+        ae_started = Clock::now();
+        ae_frames_time = ae_started;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            ae_published_last = 0;
+        }
+
+        // Seed the controller from what the device actually holds, so the first
+        // decision is a correction from reality (the config exposure), not from
+        // an arbitrary state.
+        double exposure = config.exposure_us;
+        double gain = config.gain_db;
+        const int index = aeMasterIndex();
+        if (index >= 0) {
+            channels[static_cast<std::size_t>(index)]->camera.readExposureTime(&exposure);
+            channels[static_cast<std::size_t>(index)]->camera.readGain(&gain);
+        }
+        const double offset = aeOffsetDb(static_cast<std::size_t>(std::max(0, index)));
+        ae = AutoExposureController(ae_config);
+        ae.reset(exposure, gain - offset);
+
+        openAeCsv();
+        ae_thread = std::thread([impl = this] { impl->aeLoop(); });
+        HIKQUAD_LOG(Info) << "AE: master/slave enabled; master=cam" << index
+                          << " target_luma=" << ae_config.target_luma
+                          << " interval=" << ae_config.update_interval_ms << " ms kp="
+                          << ae_config.kp << " ki=" << ae_config.ki << " exposure=["
+                          << ae_config.exposure_min_us << "," << ae_config.exposure_max_us
+                          << "] us gain=[" << ae_config.gain_min_db << ","
+                          << ae_config.gain_max_db << "] dB";
+    }
+
+    void openAeCsv() {
+        ae_csv.reset();
+        if (ae_config.csv_path.empty()) {
+            return;
+        }
+        auto stream = std::make_unique<std::ofstream>(ae_config.csv_path,
+                                                      std::ios::out | std::ios::trunc);
+        if (!stream->is_open()) {
+            HIKQUAD_LOG(Warn) << "AE: cannot open csv " << ae_config.csv_path
+                              << "; continuing without it";
+            return;
+        }
+        *stream << "t_s,set,p50,mean,sat_fraction,expo_us,gain_db,ev,applied,write_ms,"
+                << "fps,cam0_mean,cam1_mean,cam2_mean,cam3_mean\n";
+        stream->flush();
+        ae_csv = std::move(stream);
+        HIKQUAD_LOG(Info) << "AE: writing " << ae_config.csv_path;
+    }
+
+    void stopAeThread() {
+        if (!ae_thread.joinable()) {
+            if (ae_csv) {
+                ae_csv.reset();
+            }
+            return;
+        }
+        ae_stop.store(true);
+        ae_cv.notify_all();
+        ae_thread.join();
+        if (ae_csv) {
+            ae_csv->flush();
+            ae_csv.reset();
+        }
+    }
+
+    void aeLoop() {
+        const auto period =
+            std::chrono::milliseconds(std::max(100, ae_config.update_interval_ms));
+        auto next = Clock::now() + period;
+        while (!ae_stop.load()) {
+            {
+                std::unique_lock<std::mutex> lock(ae_mutex);
+                if (ae_cv.wait_until(lock, next, [&] { return ae_stop.load(); })) {
+                    break;
+                }
+            }
+            if (ae_stop.load()) {
+                break;
+            }
+            aeTick();
+            next += period;
+            const auto now = Clock::now();
+            if (next < now) {
+                next = now + period;  // a slow tick must not trigger a burst
+            }
+        }
+    }
+
+    double aeOffsetDb(std::size_t index) const {
+        return index < ae_config.per_camera_offset_db.size()
+                   ? ae_config.per_camera_offset_db[index]
+                   : 0.0;
+    }
+
+    /// Write one exposure/gain pair to every camera, read it back, and report
+    /// the write duration. Returns false when the device rejected a write.
+    bool applyAeToAll(double exposure_us, double gain_db, double* write_ms,
+                      double* master_exposure, double* master_gain) {
+        const auto begin = Clock::now();
+        bool ok = true;
+        std::vector<double> requested_exposure(channels.size(), exposure_us);
+        std::vector<double> requested_gain(channels.size(), gain_db);
+        for (std::size_t i = 0; i < channels.size(); ++i) {
+            requested_gain[i] = gain_db + aeOffsetDb(i);
+            hikquad::Camera& camera = channels[i]->camera;
+            if (!camera.setExposureTime(exposure_us) || !camera.setGain(requested_gain[i])) {
+                ok = false;
+            }
+        }
+        // Read back: the camera may clamp to its own min/max, and that is the
+        // real four-way state the next update starts from.
+        for (std::size_t i = 0; i < channels.size(); ++i) {
+            double exposure = 0.0;
+            double gain = 0.0;
+            const bool read_ok = channels[i]->camera.readExposureTime(&exposure) &&
+                                 channels[i]->camera.readGain(&gain);
+            if (!read_ok) {
+                ok = false;
+                continue;
+            }
+            const double expo_tolerance = std::max(100.0, 0.02 * requested_exposure[i]);
+            if (std::fabs(exposure - requested_exposure[i]) > expo_tolerance ||
+                std::fabs(gain - requested_gain[i]) > 0.15) {
+                HIKQUAD_LOG(Warn) << "AE: cam" << i << " readback differs (asked "
+                                  << requested_exposure[i] << "us/" << requested_gain[i]
+                                  << "dB, read " << exposure << "us/" << gain << "dB)";
+            }
+            if (static_cast<int>(i) == aeMasterIndex()) {
+                *master_exposure = exposure;
+                *master_gain = gain;
+            }
+            // Keep reconnect opens on the current global level instead of the
+            // startup config value.
+            std::lock_guard<std::mutex> lock(mutex);
+            channels[i]->camera_config.exposure_us = exposure;
+            channels[i]->camera_config.gain_db = gain;
+        }
+        *write_ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        return ok;
+    }
+
+    void logAeCsv(double t_s, std::uint64_t set_index_value, const LumaStats& stats,
+                  double exposure_us, double gain_db, double ev, bool applied, double write_ms,
+                  double fps, const std::vector<double>& means) {
+        if (!ae_csv) {
+            return;
+        }
+        (*ae_csv) << std::fixed << std::setprecision(4) << t_s << ',' << set_index_value << ','
+                  << stats.p50 << ',' << stats.mean << ',' << stats.p99_sat << ',' << exposure_us
+                  << ',' << gain_db << ',' << ev << ',' << (applied ? 1 : 0) << ',' << write_ms
+                  << ',' << fps;
+        for (std::size_t i = 0; i < means.size(); ++i) {
+            (*ae_csv) << ',' << means[i];
+        }
+        (*ae_csv) << '\n';
+        ae_csv->flush();
+    }
+
+    void aeTick() {
+        const double stale_ms = std::max(500.0, 3.0 * ae_config.update_interval_ms);
+        std::vector<Frame> newest;
+        std::uint64_t master_published = 0;
+        bool master_found = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            newest.resize(channels.size());
+            for (std::size_t i = 0; i < channels.size(); ++i) {
+                if (!channels[i]->history.empty()) {
+                    newest[i] = channels[i]->history.back();
+                }
+            }
+            if (const int mi = aeMasterIndex(); mi >= 0) {
+                master_published =
+                    channels[static_cast<std::size_t>(mi)]->published;
+            }
+            const int index = aeMasterIndex();
+            if (index >= 0) {
+                const Frame& master = newest[static_cast<std::size_t>(index)];
+                master_found = !aeFrameStale(master, stale_ms) &&
+                               master.sequence > ae_last_sequence;
+                if (master_found) {
+                    ae_last_sequence = master.sequence;
+                }
+            }
+        }
+        ++ae_ticks;
+        const double t_s = std::chrono::duration<double>(Clock::now() - ae_started).count();
+
+        // Frame rate over this window (the AE-change-does-not-drop-fps check).
+        double fps = 0.0;
+        {
+            const auto now = Clock::now();
+            const double dt =
+                std::chrono::duration<double>(now - ae_frames_time).count();
+            if (dt > 0.2) {
+                fps = static_cast<double>(master_published - ae_published_last) / dt;
+                ae_last_fps = fps;
+                ae_published_last = master_published;
+                ae_frames_time = now;
+            } else {
+                fps = ae_last_fps;
+            }
+        }
+
+        std::vector<double> means;
+        LumaStats stats;
+        if (master_found) {
+            const int index = aeMasterIndex();
+            const Frame& master = newest[static_cast<std::size_t>(index)];
+            stats = measureLuma(master.raw, master.format, ae_config.downsample);
+            means.reserve(newest.size());
+            for (const Frame& frame : newest) {
+                means.push_back(frame.raw.empty() ? -1.0
+                                                  : measureMean(frame.raw, frame.format,
+                                                                ae_config.downsample));
+            }
+        }
+
+        if (!master_found) {
+            ++ae_skips;
+            if (ae_skips <= 3 || ae_skips % 10 == 0) {
+                HIKQUAD_LOG(Warn)
+                    << "AE: master frame missing/stale (no new complete frame within "
+                    << stale_ms << " ms); skipping this update without touching parameters"
+                    << " (skips=" << ae_skips << ")";
+            }
+            logAeCsv(t_s, ae_ticks, stats, ae.exposureUs(), ae.gainDb(), 0.0, false, 0.0, fps,
+                     means);
+            return;
+        }
+
+        // Motion scalar over the last update interval: mean per-camera 1/8 gray
+        // MAD, the adaptive-feather metric. Using the same threshold (3.0) and
+        // implementation keeps "rack moving" consistent between the seam
+        // weights and the exposure cap. The interval is the AE tick (1.5 s),
+        // which is more sensitive than the 100 ms gate interval: a moving rack
+        // is never missed, while a static scene stays under 1.
+        double motion = 0.0;
+        int motion_cameras = 0;
+        if (ae_prev_motion_raw.size() != newest.size()) {
+            ae_prev_motion_raw.assign(newest.size(), cv::Mat());
+        }
+        for (std::size_t i = 0; i < newest.size(); ++i) {
+            const Frame& frame = newest[i];
+            if (frame.raw.empty()) {
+                continue;
+            }
+            if (!ae_prev_motion_raw[i].empty()) {
+                // Compensate the global brightness change first: the room's
+                // lights drift (measured +15% in 7 s in this room), and a plain
+                // frame difference reads a light ramp as rack motion. Scaling
+                // the new frame to the previous mean keeps the metric sensitive
+                // to *structural* change (motion) only.
+                const double prev_mean = cv::mean(ae_prev_motion_raw[i])[0];
+                const double cur_mean = cv::mean(frame.raw)[0];
+                double prev = prev_mean;
+                double cur = cur_mean;
+                const double alpha = (cur_mean > 1.0 && prev_mean > 1.0)
+                                         ? prev_mean / cur_mean
+                                         : 1.0;
+                cv::Mat scaled;
+                if (std::isfinite(alpha) && alpha > 0.5 && alpha < 2.0) {
+                    frame.raw.convertTo(scaled, frame.raw.type(), alpha);
+                }
+                const cv::Mat& probe = scaled.empty() ? frame.raw : scaled;
+                const double diff = MotionFeatherGate::frameDifference(ae_prev_motion_raw[i], probe);
+                if (diff >= 0.0) {
+                    motion += diff;
+                    ++motion_cameras;
+                }
+                prev = prev;
+                cur = cur;
+            }
+            ae_prev_motion_raw[i] = frame.raw.clone();
+        }
+        if (motion_cameras > 0) {
+            motion /= static_cast<double>(motion_cameras);
+        } else {
+            motion = ae_last_motion;
+        }
+        if (ae_motion_skip_ticks > 0) {
+            // Own-actuation dead zone: don't let the brightness step we just
+            // commanded be read as rack motion.
+            --ae_motion_skip_ticks;
+            motion = 0.0;
+        }
+        ae_last_motion = motion;
+
+        const AeDecision decision = ae.update(stats, motion);
+        if (decision.unlocked) {
+            ae_logged_locked = false;
+            ae_logged_asleep = false;
+            HIKQUAD_LOG(Info) << "AE: rerun_on_sustained_saturation re-armed the controller"
+                              << " (sat=" << stats.p99_sat * 100.0 << "% over >="
+                              << ae_config.rerun_seconds << " s); tuning again";
+        }
+        if (!decision.apply) {
+            if (decision.locked) {
+                if (!ae_logged_locked) {
+                    ae_logged_locked = true;
+                    HIKQUAD_LOG(Info)
+                        << "AE: locked expo=" << decision.exposure_us << "us"
+                        << " gain=" << decision.gain_db << "dB"
+                        << " p50=" << stats.p50 << " sat=" << std::fixed
+                        << std::setprecision(2) << stats.p99_sat * 100.0 << "%"
+                        << " (oneshot: no further exposure/gain writes)";
+                }
+            } else if (decision.asleep && !ae_logged_asleep) {
+                ae_logged_asleep = true;
+                HIKQUAD_LOG(Info)
+                    << "AE: asleep" << (decision.clip_limited ? " (limited: target"
+                                                              " unreachable at the current"
+                                                              " clipping / gain ceiling)" : "")
+                    << " at p50=" << stats.p50 << " sat=" << stats.p99_sat * 100.0
+                    << "% expo=" << decision.exposure_us << " us gain=" << decision.gain_db
+                    << " dB (wakes on clip >" << ae_config.saturation_limit * 200.0
+                    << "%, on scene change >" << ae_config.wake_band * 100.0 << "%)";
+            }
+            logAeCsv(t_s, ae_ticks, stats, decision.exposure_us, decision.gain_db, decision.ev,
+                     false, 0.0, fps, means);
+            return;
+        }
+
+        double write_ms = 0.0;
+        double master_exposure = decision.exposure_us;
+        double master_gain = decision.gain_db + aeOffsetDb(
+                                                    static_cast<std::size_t>(
+                                                        std::max(0, aeMasterIndex())));
+        ae_logged_asleep = false;
+        const bool ok = applyAeToAll(decision.exposure_us, decision.gain_db, &write_ms,
+                                     &master_exposure, &master_gain);
+        if (!ok) {
+            ++ae_consecutive_failures;
+            HIKQUAD_LOG(Warn) << "AE: write rejected on at least one camera ("
+                              << ae_consecutive_failures
+                              << " consecutive); keeping the previous value";
+            if (ae_consecutive_failures >= 3) {
+                HIKQUAD_LOG(Error)
+                    << "AE: 3 consecutive write failures; disabling AE for this run"
+                    << " (runtime exposure control unavailable)";
+                ae_enabled = false;
+                ae_stop.store(true);
+            }
+        } else {
+            ae_consecutive_failures = 0;
+            ae_motion_skip_ticks = kMotionEpisodeTicks;
+            ++ae_writes;
+        }
+        // Start the next tick from what the device actually applied.
+        const double master_offset =
+            aeOffsetDb(static_cast<std::size_t>(std::max(0, aeMasterIndex())));
+        ae.setState(master_exposure, master_gain - master_offset);
+        ae_last_write_ms = write_ms;
+
+        auto format_means = [&means] {
+            std::ostringstream out;
+            out << '[';
+            for (std::size_t i = 0; i < means.size(); ++i) {
+                if (i > 0) {
+                    out << ' ';
+                }
+                out << (means[i] < 0.0 ? -1.0 : std::round(means[i] * 10.0) / 10.0);
+            }
+            out << ']';
+            return out.str();
+        };
+        HIKQUAD_LOG(Info) << "AE: p50=" << stats.p50 << " sat=" << std::fixed
+                          << std::setprecision(3) << stats.p99_sat * 100.0
+                          << "% expo=" << master_exposure << "us gain=" << master_gain
+                          << "dB ev=" << std::showpos << std::setprecision(3) << decision.ev
+                          << std::noshowpos << " motion=" << std::setprecision(2) << motion
+                          << (decision.motion_limited ? " motion_cap=15ms" : "")
+                          << (decision.motion_blocked ? " motion_blocked=no_gain_headroom" : "")
+                          << " write=" << std::setprecision(1) << write_ms
+                          << "ms fps=" << fps << " means=" << format_means();
+        logAeCsv(t_s, ae_ticks, stats, master_exposure, master_gain, decision.ev, ok, write_ms,
+                 fps, means);
+    }
+
     void stopLocked(bool wake) {
         stop.store(true);
         {
@@ -698,9 +1193,11 @@ void unregisterCameraSource(const FrameSource* source) {
 }
 }  // namespace capture
 
-CameraFrameSource::CameraFrameSource(const CameraLiveConfig& config)
+CameraFrameSource::CameraFrameSource(const CameraLiveConfig& config,
+                                       const AutoExposureConfig& auto_exposure)
     : impl_(std::make_unique<Impl>()) {
     impl_->config = config;
+    impl_->ae_config = auto_exposure;
     capture::registerCameraSource(this, impl_.get());
 }
 
@@ -756,6 +1253,15 @@ void CameraFrameSource::start(const FrameSourceConfig& config) {
                 impl->runChannel(*channel);
             });
         }
+        if (impl_->ae_config.enabled) {
+            if (impl_->probeAeWritable()) {
+                impl_->startAeThread();
+            } else {
+                HIKQUAD_LOG(Error)
+                    << "AE: runtime exposure control is not usable on this camera state;"
+                    << " continuing with the fixed config exposure (AE disabled for this run)";
+            }
+        }
     } catch (...) {
         for (auto& channel : impl_->channels) {
             impl_->closeChannel(*channel);
@@ -768,6 +1274,7 @@ void CameraFrameSource::stop() {
     if (!impl_) {
         return;
     }
+    impl_->stopAeThread();
     impl_->stopLocked(true);
     for (auto& channel : impl_->channels) {
         if (channel->thread.joinable()) {

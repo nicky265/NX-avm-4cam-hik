@@ -7,6 +7,8 @@
 //                      /stream      multipart/x-mixed-replace
 //                      /status      JSON (fps / latency / drops / queue / clients)
 //                      /snapshot.jpg
+//                      /cam/<i>     per-camera preview (multipart, i=0..3)
+//                      /cam/<i>.jpg per-camera still
 //   client threads     fan out the single encoded JPEG, so encoding cost does not
 //                      scale with the number of viewers; slow viewers just skip
 //                      frames instead of back-pressuring the encoder.
@@ -33,11 +35,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -49,6 +53,7 @@
 #include <vector>
 
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include "hikquad/live/display_web_page.hpp"
 
@@ -59,6 +64,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr std::size_t kSampleWindow = 300;
 constexpr int kMaxClients = 16;
+constexpr int kMaxCameraSlots = 4;
 constexpr int kListenBacklog = 32;
 constexpr int kSendTimeoutMs = 2000;
 constexpr int kRequestTimeoutMs = 5000;
@@ -94,6 +100,30 @@ void pushSample(std::deque<double>& samples, double value) {
     samples.push_back(value);
     while (samples.size() > kSampleWindow) {
         samples.pop_front();
+    }
+}
+
+/// Native camera frame -> BGR preview. Bayer is demosaiced with OpenCV; BGR
+/// frames are passed through untouched (callers only read the result).
+cv::Mat cameraFrameToBgr(const cv::Mat& raw, PixelFormat format) {
+    cv::Mat bgr;
+    switch (format) {
+        case PixelFormat::BGR8:
+            return raw;
+        case PixelFormat::RGB8:
+            cv::cvtColor(raw, bgr, cv::COLOR_RGB2BGR);
+            return bgr;
+        case PixelFormat::Mono8:
+            cv::cvtColor(raw, bgr, cv::COLOR_GRAY2BGR);
+            return bgr;
+        default: {
+            const int code = openCvBayerCode(format);
+            if (code < 0) {
+                return cv::Mat();
+            }
+            cv::cvtColor(raw, bgr, code);
+            return bgr;
+        }
     }
 }
 
@@ -277,6 +307,32 @@ struct MjpegSink::Impl {
     std::atomic<int> clients{0};
     std::atomic<int> consecutive_errors{0};
 
+    // --- per-camera previews (GET /cam/<i>) ------------------------------
+    // One latest-wins slot per camera. pushCamera() stores a private clone of
+    // the native frame; the camera thread demosaices/downscales/JPEG-encodes it
+    // at <= camera_stream_fps and only while that camera has HTTP clients.
+    struct CameraSlot {
+        mutable std::mutex mutex;
+        cv::Mat raw;
+        PixelFormat format = PixelFormat::Unknown;
+        std::uint64_t seq = 0;
+        std::int64_t ts_ns = 0;
+        bool fresh = false;
+        std::shared_ptr<const std::vector<unsigned char>> jpeg;
+        std::uint64_t jpeg_seq = 0;
+        std::int64_t jpeg_ts_ns = 0;
+        double jpeg_encode_ms = 0.0;
+        std::condition_variable cv;
+        std::atomic<int> clients{0};
+    };
+    std::array<std::unique_ptr<CameraSlot>, kMaxCameraSlots> camera_slots;
+    std::thread camera_thread;
+    std::atomic<std::uint64_t> camera_frames_pushed{0};
+    std::atomic<std::uint64_t> camera_frames_encoded{0};
+    std::atomic<std::uint64_t> camera_stream_frames_sent{0};
+    std::mutex camera_wake_mutex;
+    std::condition_variable camera_wake_cv;
+
     std::thread encoder_thread;
     std::thread accept_thread;
 
@@ -379,6 +435,128 @@ struct MjpegSink::Impl {
         }
     }
 
+    int cameraClients() const {
+        int total = 0;
+        for (int i = 0; i < kMaxCameraSlots; ++i) {
+            if (camera_slots[i]) {
+                total += camera_slots[i]->clients.load();
+            }
+        }
+        return total;
+    }
+
+    void pushCameraSlot(int index, const cv::Mat& raw, PixelFormat format) {
+        if (index < 0 || index >= kMaxCameraSlots || !camera_slots[index]) {
+            return;
+        }
+        if (!running.load() || raw.empty()) {
+            return;
+        }
+        cv::Mat snapshot = raw.clone();
+        if (snapshot.empty()) {
+            return;
+        }
+        CameraSlot& slot = *camera_slots[index];
+        {
+            std::lock_guard<std::mutex> lock(slot.mutex);
+            slot.raw = std::move(snapshot);
+            slot.format = format;
+            ++slot.seq;
+            slot.ts_ns = epochNsNow();
+            slot.fresh = true;
+        }
+        camera_frames_pushed.fetch_add(1);
+        camera_wake_cv.notify_all();
+    }
+
+    void cameraLoop() {
+        setName("mjpeg-cams");
+        const int fps = std::clamp(config.camera_stream_fps <= 0 ? 5 : config.camera_stream_fps, 1,
+                                   30);
+        const auto period = std::chrono::milliseconds(1000 / fps);
+        for (;;) {
+            if (stopping.load()) {
+                return;
+            }
+            if (cameraClients() == 0) {
+                std::unique_lock<std::mutex> lock(camera_wake_mutex);
+                camera_wake_cv.wait_for(lock, std::chrono::milliseconds(200), [this] {
+                    return stopping.load() || cameraClients() > 0;
+                });
+                continue;
+            }
+            const auto round_begin = Clock::now();
+            for (int i = 0; i < kMaxCameraSlots; ++i) {
+                CameraSlot& slot = *camera_slots[i];
+                if (slot.clients.load() == 0) {
+                    continue;
+                }
+                bool fresh = false;
+                {
+                    std::lock_guard<std::mutex> lock(slot.mutex);
+                    fresh = slot.fresh;
+                    slot.fresh = false;
+                }
+                if (!fresh) {
+                    continue;
+                }
+                cv::Mat raw;
+                PixelFormat format = PixelFormat::Unknown;
+                std::uint64_t seq = 0;
+                std::int64_t ts_ns = 0;
+                {
+                    std::lock_guard<std::mutex> lock(slot.mutex);
+                    raw = slot.raw;
+                    format = slot.format;
+                    seq = slot.seq;
+                    ts_ns = slot.ts_ns;
+                }
+                if (raw.empty()) {
+                    continue;
+                }
+                cv::Mat bgr = cameraFrameToBgr(raw, format);
+                if (bgr.empty()) {
+                    continue;
+                }
+                const int max_width = config.camera_stream_max_width;
+                if (max_width > 0 && bgr.cols > max_width) {
+                    const double scale = static_cast<double>(max_width) / bgr.cols;
+                    cv::resize(bgr, bgr, cv::Size(), scale, scale, cv::INTER_AREA);
+                }
+                std::vector<unsigned char> jpeg;
+                const int quality =
+                    std::clamp(config.camera_stream_quality <= 0 ? 75 : config.camera_stream_quality,
+                               1, 100);
+                const auto encode_begin = Clock::now();
+                try {
+                    const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, quality};
+                    if (!cv::imencode(".jpg", bgr, jpeg, params) || jpeg.empty()) {
+                        continue;
+                    }
+                } catch (const std::exception&) {
+                    continue;
+                }
+                const double encode_ms = elapsedMs(encode_begin);
+                {
+                    std::lock_guard<std::mutex> lock(slot.mutex);
+                    slot.jpeg = std::make_shared<const std::vector<unsigned char>>(std::move(jpeg));
+                    slot.jpeg_seq = seq;
+                    slot.jpeg_ts_ns = ts_ns;
+                    slot.jpeg_encode_ms = encode_ms;
+                }
+                slot.cv.notify_all();
+                camera_frames_encoded.fetch_add(1);
+            }
+            const auto spent = Clock::now() - round_begin;
+            if (spent < period) {
+                std::unique_lock<std::mutex> lock(camera_wake_mutex);
+                camera_wake_cv.wait_for(lock, std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                  period - spent),
+                                        [this] { return stopping.load(); });
+            }
+        }
+    }
+
     void lastError(const std::string& message) {
         std::lock_guard<std::mutex> lock(stats_mutex);
         if (last_error.empty()) {
@@ -457,6 +635,13 @@ struct MjpegSink::Impl {
              << ",\"max_clients\":" << kMaxClients
              << ",\"stream_frames_sent\":" << stream_frames_sent.load()
              << ",\"stream_bytes_sent\":" << stream_bytes_sent.load()
+             << ",\"camera_frames_pushed\":" << camera_frames_pushed.load()
+             << ",\"camera_frames_encoded\":" << camera_frames_encoded.load()
+             << ",\"camera_clients\":[";
+        for (int i = 0; i < kMaxCameraSlots; ++i) {
+            json << (i == 0 ? "" : ",") << (camera_slots[i] ? camera_slots[i]->clients.load() : 0);
+        }
+        json << "],\"camera_stream_frames_sent\":" << camera_stream_frames_sent.load()
              << ",\"http_requests\":" << http_requests.load()
              << ",\"last_error\":\"" << jsonEscape(error) << "\""
              << "}";
@@ -557,6 +742,146 @@ struct MjpegSink::Impl {
         }
     }
 
+    bool serveCameraSnapshot(int fd, int index) {
+        CameraSlot& slot = *camera_slots[index];
+        std::shared_ptr<const std::vector<unsigned char>> jpeg;
+        {
+            std::unique_lock<std::mutex> lock(slot.mutex);
+            slot.cv.wait_for(lock, std::chrono::milliseconds(1500),
+                             [this, &slot] { return stopping.load() || slot.jpeg != nullptr; });
+            jpeg = slot.jpeg;
+        }
+        if (!jpeg || jpeg->empty()) {
+            // No preview client has driven the encoder yet: encode one frame
+            // from the latest native frame on demand.
+            cv::Mat raw;
+            PixelFormat format = PixelFormat::Unknown;
+            {
+                std::lock_guard<std::mutex> lock(slot.mutex);
+                raw = slot.raw;
+                format = slot.format;
+            }
+            cv::Mat bgr = raw.empty() ? cv::Mat() : cameraFrameToBgr(raw, format);
+            if (!bgr.empty()) {
+                const int max_width = config.camera_stream_max_width;
+                if (max_width > 0 && bgr.cols > max_width) {
+                    const double scale = static_cast<double>(max_width) / bgr.cols;
+                    cv::resize(bgr, bgr, cv::Size(), scale, scale, cv::INTER_AREA);
+                }
+                std::vector<unsigned char> encoded;
+                const int quality = std::clamp(
+                    config.camera_stream_quality <= 0 ? 75 : config.camera_stream_quality, 1, 100);
+                if (cv::imencode(".jpg", bgr, encoded, {cv::IMWRITE_JPEG_QUALITY, quality})) {
+                    jpeg = std::make_shared<const std::vector<unsigned char>>(std::move(encoded));
+                    std::lock_guard<std::mutex> lock(slot.mutex);
+                    slot.jpeg = jpeg;
+                }
+            }
+        }
+        if (!jpeg || jpeg->empty()) {
+            HttpResponse response;
+            response.code = 503;
+            response.reason = "Service Unavailable";
+            response.content_type = "application/json";
+            response.body = "{\"error\":\"no frame available for this camera\"}";
+            return sendHttpResponse(fd, response);
+        }
+        std::ostringstream head;
+        head << "HTTP/1.1 200 OK\r\n"
+             << "Content-Type: image/jpeg\r\n"
+             << "Content-Length: " << jpeg->size() << "\r\n"
+             << "Access-Control-Allow-Origin: *\r\n"
+             << "Cache-Control: no-store\r\n"
+             << "Connection: close\r\n\r\n";
+        return sendText(fd, head.str()) && sendAll(fd, jpeg->data(), jpeg->size());
+    }
+
+    bool serveCameraStream(int fd, int index) {
+        CameraSlot& slot = *camera_slots[index];
+        slot.clients.fetch_add(1);
+        camera_wake_cv.notify_all();
+        struct ClientLease {
+            CameraSlot* slot;
+            ~ClientLease() { slot->clients.fetch_sub(1); }
+        } lease{&slot};
+        static const char* kHead =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n"
+            "Cache-Control: no-cache, no-store, must-revalidate\r\n"
+            "Pragma: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "X-Accel-Buffering: no\r\n"
+            "Connection: close\r\n\r\n";
+        if (!sendText(fd, kHead)) {
+            return false;
+        }
+        std::uint64_t last_seq = 0;
+        for (;;) {
+            std::shared_ptr<const std::vector<unsigned char>> jpeg;
+            std::uint64_t seq = 0;
+            std::int64_t ts_ns = 0;
+            double encode_ms = 0.0;
+            {
+                std::unique_lock<std::mutex> lock(slot.mutex);
+                slot.cv.wait_for(lock, std::chrono::milliseconds(500), [this, &slot, &last_seq] {
+                    return stopping.load() ||
+                           (slot.jpeg != nullptr && slot.jpeg_seq != last_seq);
+                });
+                if (stopping.load()) {
+                    return true;
+                }
+                if (!slot.jpeg || slot.jpeg_seq == last_seq) {
+                    continue;
+                }
+                jpeg = slot.jpeg;
+                seq = slot.jpeg_seq;
+                ts_ns = slot.jpeg_ts_ns;
+                encode_ms = slot.jpeg_encode_ms;
+                last_seq = seq;
+            }
+            std::ostringstream part;
+            part << "--frame\r\n"
+                 << "Content-Type: image/jpeg\r\n"
+                 << "Content-Length: " << jpeg->size() << "\r\n"
+                 << "X-Frame-Seq: " << seq << "\r\n"
+                 << "X-Frame-Ts: " << ts_ns << "\r\n"
+                 << "X-Frame-Encode-Ms: " << fixed2(encode_ms) << "\r\n"
+                 << "X-Camera-Index: " << index << "\r\n"
+                 << "\r\n";
+            const std::string header = part.str();
+            if (!sendText(fd, header) || !sendAll(fd, jpeg->data(), jpeg->size()) ||
+                !sendText(fd, "\r\n")) {
+                return true;
+            }
+            camera_stream_frames_sent.fetch_add(1);
+        }
+    }
+
+    bool serveCamera(const std::string& path, int fd) {
+        std::string rest = path.substr(5);  // after "/cam/"
+        std::string first = rest;
+        bool snapshot = false;
+        const std::size_t dot = first.find('.');
+        if (dot != std::string::npos && first.substr(dot) == ".jpg") {
+            snapshot = true;
+            first.resize(dot);
+        }
+        char* end = nullptr;
+        const long index = first.empty() ? -1 : std::strtol(first.c_str(), &end, 10);
+        if (first.empty() || end == nullptr || *end != '\0' || index < 0 ||
+            index >= kMaxCameraSlots || !camera_slots[index]) {
+            HttpResponse response;
+            response.code = 404;
+            response.reason = "Not Found";
+            response.content_type = "application/json";
+            response.body = "{\"error\":\"unknown camera\",\"path\":\"" +
+                            jsonEscape(path) + "\"}";
+            return sendHttpResponse(fd, response);
+        }
+        return snapshot ? serveCameraSnapshot(fd, static_cast<int>(index))
+                        : serveCameraStream(fd, static_cast<int>(index));
+    }
+
     void handleClient(int fd) {
         setName("mjpeg-client");
         HttpRequest request;
@@ -580,6 +905,8 @@ struct MjpegSink::Impl {
             keep = serveStatus(fd);
         } else if (request.path == "/snapshot.jpg" || request.path == "/snapshot") {
             keep = serveSnapshot(fd);
+        } else if (request.path.rfind("/cam/", 0) == 0) {
+            keep = serveCamera(request.path, fd);
         } else {
             HttpResponse response;
             response.code = 404;
@@ -791,8 +1118,21 @@ bool MjpegSink::start(const DisplaySinkConfig& config, std::string* error) {
     impl_->running.store(true);
     impl_->started.store(true);
     impl_->start_time = Clock::now();
+    for (int i = 0; i < kMaxCameraSlots; ++i) {
+        if (!impl_->camera_slots[i]) {
+            impl_->camera_slots[i] = std::make_unique<MjpegSink::Impl::CameraSlot>();
+        }
+        impl_->camera_slots[i]->clients.store(0);
+        impl_->camera_slots[i]->seq = 0;
+        impl_->camera_slots[i]->fresh = false;
+        impl_->camera_slots[i]->jpeg.reset();
+    }
+    impl_->camera_frames_pushed.store(0);
+    impl_->camera_frames_encoded.store(0);
+    impl_->camera_stream_frames_sent.store(0);
     impl_->encoder_thread = std::thread([this] { impl_->encoderLoop(); });
     impl_->accept_thread = std::thread([this] { impl_->acceptLoop(); });
+    impl_->camera_thread = std::thread([this] { impl_->cameraLoop(); });
     setError(error, "");
     return true;
 }
@@ -847,6 +1187,20 @@ bool MjpegSink::push(const cv::Mat& bgr, bool* dropped, std::string* error) {
     return true;
 }
 
+void MjpegSink::pushCamera(int index, const cv::Mat& raw, PixelFormat format) {
+    if (!impl_ || !impl_->started.load()) {
+        return;
+    }
+    impl_->pushCameraSlot(index, raw, format);
+}
+
+bool MjpegSink::cameraStreamsWanted() const {
+    if (!impl_ || !impl_->running.load()) {
+        return false;
+    }
+    return impl_->cameraClients() > 0;
+}
+
 void MjpegSink::stop() {
     if (!impl_ || !impl_->started.load()) {
         return;
@@ -855,6 +1209,12 @@ void MjpegSink::stop() {
     impl_->running.store(false);
     impl_->frame_cv.notify_all();
     impl_->jpeg_cv.notify_all();
+    impl_->camera_wake_cv.notify_all();
+    for (int i = 0; i < kMaxCameraSlots; ++i) {
+        if (impl_->camera_slots[i]) {
+            impl_->camera_slots[i]->cv.notify_all();
+        }
+    }
     if (impl_->listen_fd >= 0) {
         ::shutdown(impl_->listen_fd, SHUT_RDWR);
         ::close(impl_->listen_fd);
@@ -866,6 +1226,9 @@ void MjpegSink::stop() {
     impl_->closeAllClients();
     if (impl_->encoder_thread.joinable()) {
         impl_->encoder_thread.join();
+    }
+    if (impl_->camera_thread.joinable()) {
+        impl_->camera_thread.join();
     }
     {
         std::lock_guard<std::mutex> lock(impl_->frame_mutex);

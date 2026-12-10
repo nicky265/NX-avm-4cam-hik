@@ -57,6 +57,59 @@ cmake --build build -j
 
 常用参数见 `./build/hik_quad_stitch --help`。
 
+## 全局主从自动曝光（AE）
+
+`hik_quad_live` 的 AE 默认是**启动定一次、之后锁死**（`mode: "oneshot"`）：
+以 cam0 为主相机测 1/8 下采样灰度的 `p50` 与高光占比，PI 调曝光（100 µs 步长，
+2000–25000 µs），曝光顶到 25 ms 后把剩余 EV **全部转给增益**（0.1 dB 步长，
+0–23.5 dB；硬件实测 >23.694 dB 会被读回夹掉，26 dB 请求不可用）。收敛（进入
+±5% 死区）或顶到硬件上限时**立即锁定**，打印
+`AE: locked expo=…us gain=…dB p50=… sat=…`，之后不再下发任何曝光/增益；AE 线程
+只保留监控日志与 CSV。同一组参数下发四路并逐路读回校验，四路相对亮度差仍由
+`gain.json` 负责。
+
+为什么默认 oneshot：运动时改曝光会让道缝亮度台阶在时间上跳变，人眼看到闪烁；
+锁死保证整段视频的接缝亮度稳定。25 ms 上限是**拖影**定的（机架 25°/s 时
+≈5.4 px，90 ms ≈19 px），不是灵敏度定的；本房间偏暗时 AE 会自然停在
+25 ms / 23.5 dB 的"上顶"稳态（p50≈70，到不了 90），这是期望行为，不是未收敛。
+
+`mode: "continuous"` 保留旧的持续调节行为（调试用）；`master_slave` 接受为
+continuous 的别名。`motion_aware` 只对 continuous 有意义，默认 `false`；
+oneshot 下即使打开也会被忽略（Warn 一次），因为锁定后参数不再随运动变化。
+
+可选重锁触发（默认关 = 锁死到底）：
+`rerun_on_sustained_saturation{enabled:false, frac:0.05, seconds:5, max_reruns:3}`
+—— 锁定后只有饱和像素占比持续 >5% 达 5 s（例如有人把灯全打开）才允许重跑一次
+AE，最多 3 次，防止来回抖。
+
+配置写在 `config/*.json` 的根节点 `auto_exposure{}`（也可放在 `camera{}`）：
+
+| 键 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false` | 关闭时不建 AE 线程、不写任何相机参数，行为与旧版本一致 |
+| `mode` / `master_index` | `oneshot` / `0` | oneshot 启动收敛后锁死；continuous 持续调节；主相机索引 |
+| `target_luma` | `90` | 目标 p50（0–255） |
+| `exposure_min_us` / `exposure_max_us` | `2000` / `25000` | 曝光范围（25 ms @25°/s ≈5.4 px 拖影） |
+| `gain_min_db` / `gain_max_db` | `0` / `23.5` | 增益范围（>23.694 dB 被硬件夹掉） |
+| `update_interval_ms` | `1500` | 调整周期 |
+| `kp` / `ki` | `0.35` / `0.05` | PI 参数（对数误差） |
+| `max_step_ev` | `0.5` | 单步 EV 上限 |
+| `saturation_limit` | `0.09` | 高光占比上限；实测削顶前沿，若要求 ≤0.5% 则 `target_luma≈18` |
+| `sleep_band` / `wake_band` / `sleep_updates` | `0.05` / `0.15` / `3` | 收敛死区/唤醒滞回（continuous） |
+| `downsample` | `8` | 亮度统计下采样倍数 |
+| `per_camera_offset_db` | `[0,0,0,0]` | 每路相对主相机的 dB 偏置（默认全 0） |
+| `motion_aware.enabled` | `false` | 仅 continuous 生效；运动时压曝光到 `exposure_max_us_motion` |
+| `motion_aware.exposure_max_us_motion` | `15000` | continuous 运动时曝光上限 |
+| `motion_aware.recover_frames` | `20` | 停止运动后恢复所需帧数（10 fps ⇒ 2 tick） |
+| `motion_aware.motion_threshold` | `3.0` | 与 `stitch.adaptive_feather` 同一标量同一阈值 |
+| `rerun_on_sustained_saturation.*` | `enabled:false` | 可选重锁：`frac` 0.05、`seconds` 5、`max_reruns` 3 |
+| `csv_path` | 空 | 可选，每 tick 写一行 CSV（锁定后仍写监控行） |
+
+开箱配置：`config/live-avm-ae-3072x768.json`（AE 开、`mode=oneshot`、
+`motion_aware.enabled=false`、mjpeg 8092、10 fps、`saturation_limit=0.09`）；
+设计与调参见 [docs/AUTO-EXPOSURE.md](docs/AUTO-EXPOSURE.md)，2026-12-10 的
+oneshot 实测（锁定时刻、锁后 p50 波动、四路亮度差冻结）见该文档 v3 章节。
+
 ## 代码结构
 
 | 路径 | 内容 |

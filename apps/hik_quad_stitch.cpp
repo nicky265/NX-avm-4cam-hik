@@ -48,7 +48,7 @@ void requireSize(const std::string& path, const cv::Size& actual, const cv::Size
 
 int main(int argc, char** argv) {
     hikquad::CliParser cli(argc, argv);
-    const std::vector<std::string> allowed = {"--config", "--calib", "--input", "--out",
+    const std::vector<std::string> allowed = {"--config", "--calib", "--lut-dir", "--input", "--out",
                                               "--fps",    "--verbose", "--quiet", "--log-level",
                                               "--help"};
     std::string cli_error;
@@ -61,6 +61,8 @@ int main(int argc, char** argv) {
             argv[0],
             "Stitch four cameras into one panorama.\n\n"
             "  --calib DIR   calibration directory written by hik_quad_calib (default: data/calib)\n"
+            "  --lut-dir DIR load lut.bin/weight.bin/gain.json from DIR instead of --calib\n"
+            "                (DIR/camera_k/..., e.g. an avm_pipeline run directory)\n"
             "  --input DIR   cam0.png ... (single image) or cam0.mp4 ... (whole video)\n"
             "  --out FILE    panorama.jpg or panorama.mp4\n"
             "  --fps FPS     output video frame rate (default: source video rate)\n\n"
@@ -79,6 +81,12 @@ int main(int argc, char** argv) {
 
         const std::string calib =
             fs::absolute(hikquad::app::pathOption(cli, "--calib", "data/calib")).string();
+        // `--lut-dir` decouples the geometry/calibration (intrinsics.yml) from a
+        // rebuilt LUT/weight/gain set: switching a run only changes this flag.
+        const std::string lut_dir_option = cli.get("--lut-dir");
+        const std::string lut_root = lut_dir_option.empty()
+                                         ? calib
+                                         : fs::absolute(lut_dir_option).string();
 
         std::string input = cli.get("--input");
         if (input.empty()) {
@@ -121,12 +129,14 @@ int main(int argc, char** argv) {
         std::vector<cv::Size> expected_sizes(static_cast<size_t>(count));
         for (int camera = 0; camera < count; ++camera) {
             const fs::path camera_dir = fs::path(calib) / ("camera_" + std::to_string(camera));
+            const fs::path lut_camera_dir =
+                fs::path(lut_root) / ("camera_" + std::to_string(camera));
             const hikquad::Intrinsics intrinsics =
                 hikquad::readIntrinsicsYml((camera_dir / "intrinsics.yml").string());
             expected_sizes[static_cast<size_t>(camera)] =
                 cv::Size(intrinsics.width, intrinsics.height);
 
-            hikquad::Lut lut = hikquad::readLutBin((camera_dir / "lut.bin").string(), camera);
+            hikquad::Lut lut = hikquad::readLutBin((lut_camera_dir / "lut.bin").string(), camera);
             if (camera == 0) {
                 stitch_input.out_width = lut.width;
                 stitch_input.out_height = lut.height;
@@ -135,7 +145,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("LUT sizes differ between cameras");
             }
 
-            const fs::path weight_path = camera_dir / "weight.bin";
+            const fs::path weight_path = lut_camera_dir / "weight.bin";
             cv::Mat weight = fs::exists(weight_path)
                                  ? hikquad::readWeightBin(weight_path.string(), camera)
                                  : weightFromLut(lut);

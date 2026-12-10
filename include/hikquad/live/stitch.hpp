@@ -15,6 +15,7 @@
 
 #include <opencv2/core.hpp>
 
+#include "hikquad/live/adaptive_feather.hpp"
 #include "hikquad/live/frame.hpp"
 
 namespace hikquad::live {
@@ -33,6 +34,15 @@ struct StitchConfig {
     std::string lut_dir;
     /// LUT v2 flag consumed by dir02; P1 ignores it (v1 weights are used as-is).
     bool require_normalized_weights = false;
+    /// Downgrade the "weight > 0 but map == -1" load-time failure to "zero
+    /// those weights and renormalize" (with a warning). Default false: sampling
+    /// an out-of-range map would silently pull a clamped border pixel into the
+    /// seam, so refusing to start is the safe behaviour.
+    bool allow_invalid_weight_map = false;
+    /// stitch.adaptive_feather: switch from weight.bin (rest) to
+    /// weight_motion.bin (wider feather) while the rack moves. Disabled by
+    /// default; when disabled the engines load exactly one weight set.
+    AdaptiveFeatherConfig adaptive_feather;
 };
 
 class StitchEngine {
@@ -57,6 +67,8 @@ public:
 struct StitchTimings {
     double demosaic_ms = 0.0;
     double blend_ms = 0.0;
+    /// Adaptive-feather motion metric + hysteresis (0 when disabled).
+    double motion_ms = 0.0;
     double total_ms = 0.0;
 };
 

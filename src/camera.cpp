@@ -782,6 +782,69 @@ bool Camera::triggerSoftware() {
     return true;
 }
 
+bool Camera::setExposureTime(double exposure_us) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->handle == nullptr) {
+        return false;
+    }
+    const int result = MV_CC_SetFloatValue(impl_->handle, "ExposureTime",
+                                           static_cast<float>(exposure_us));
+    if (result != MV_OK) {
+        HIKQUAD_LOG(Warn) << "set ExposureTime(" << exposure_us << " us) rejected: "
+                          << mvsErrorText(result)
+                          << " (0x80000106 MV_E_GC_ACCESS means GenICam forbids the write "
+                             "while streaming)";
+        return false;
+    }
+    return true;
+}
+
+bool Camera::setGain(double gain_db) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->handle == nullptr) {
+        return false;
+    }
+    const int result =
+        MV_CC_SetFloatValue(impl_->handle, "Gain", static_cast<float>(gain_db));
+    if (result != MV_OK) {
+        HIKQUAD_LOG(Warn) << "set Gain(" << gain_db << " dB) rejected: " << mvsErrorText(result);
+        return false;
+    }
+    return true;
+}
+
+bool Camera::readExposureTime(double* exposure_us) const {
+    if (exposure_us == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->handle == nullptr) {
+        return false;
+    }
+    MVCC_FLOATVALUE value{};
+    if (MV_CC_GetFloatValue(impl_->handle, "ExposureTime", &value) != MV_OK) {
+        return false;
+    }
+    *exposure_us = value.fCurValue;
+    return true;
+}
+
+bool Camera::readGain(double* gain_db) const {
+    if (gain_db == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (impl_->handle == nullptr) {
+        return false;
+    }
+    MVCC_FLOATVALUE value{};
+    if (MV_CC_GetFloatValue(impl_->handle, "Gain", &value) != MV_OK) {
+        return false;
+    }
+    *gain_db = value.fCurValue;
+    return true;
+}
+
 CameraSettings Camera::settings() const {
     CameraSettings out = impl_->settings(config_);
     out.serial = device_.serial;

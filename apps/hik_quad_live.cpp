@@ -264,7 +264,8 @@ int main(int argc, char** argv) {
 
         std::unique_ptr<hikquad::live::FrameSource> source;
         if (config.source == "camera") {
-            source = std::make_unique<hikquad::live::CameraFrameSource>(config.camera);
+            source = std::make_unique<hikquad::live::CameraFrameSource>(config.camera,
+                                                                        config.auto_exposure);
         } else {
             source = std::make_unique<hikquad::live::ReplayFrameSource>(config.replay);
         }
@@ -312,6 +313,8 @@ int main(int argc, char** argv) {
             stitch_config.out_height = config.out_height;
             stitch_config.calibration_dir = config.calibration_dir;
             stitch_config.lut_dir = config.lut_dir;
+            stitch_config.allow_invalid_weight_map = config.allow_invalid_weight_map;
+            stitch_config.adaptive_feather = config.adaptive_feather;
             std::string stitch_error;
             if (!engine->configure(stitch_config, &stitch_error)) {
                 throw std::runtime_error("stitch configure failed: " + stitch_error);
@@ -329,6 +332,24 @@ int main(int argc, char** argv) {
             throw std::runtime_error("display start failed: " + error);
         }
 
+        // Derive the stats watchdog thresholds from the configured capture
+        // rate: the built-in 18/18/20 defaults assume 20 fps and report a
+        // healthy 10 fps pipeline as a permanent fps/skew storm. Explicit
+        // HIKQ_STATS_* variables still win (overwrite = 0).
+        {
+            char value[32];
+            const auto set_derived = [&value](const char* name, double derived) {
+                std::snprintf(value, sizeof(value), "%.3f", derived);
+                ::setenv(name, value, 0);
+            };
+            if (config.camera.fps > 0.0) {
+                set_derived("HIKQ_STATS_FPS_MIN", 0.9 * config.camera.fps);
+                set_derived("HIKQ_STATS_CAM_FPS_MIN", 0.85 * config.camera.fps);
+            }
+            if (config.sync_max_skew_configured) {
+                set_derived("HIKQ_STATS_SKEW_P95_MS", config.sync_max_skew_ms);
+            }
+        }
         hikquad::live::Stats stats(config.stats);
         stats.setWatchdogCallback([](const std::string& reason) {
             std::cerr << "[watchdog] " << reason << "\n";
@@ -353,6 +374,8 @@ int main(int argc, char** argv) {
 
         hikquad::live::SyncConfig sync_config;
         sync_config.camera_count = source->cameraCount();
+        sync_config.max_skew_ms = config.sync_max_skew_ms;
+        sync_config.max_age_ms = config.sync_max_age_ms;
         hikquad::live::SyncSelector selector(sync_config);
 
         std::printf("[live] source=%s (%s) stitch=%s display=%s size=%dx%d -> %dx%d\n",
@@ -440,6 +463,14 @@ int main(int argc, char** argv) {
 
             record.pair_ok = true;
             record.skew_ms = set.skew_ms;
+            // Per-camera preview feeds (GET /cam/<i> on the MJPEG sink): the
+            // sink clones the raw frames only while a preview client is
+            // connected, so normal live viewing pays nothing for them.
+            if (sink->cameraStreamsWanted()) {
+                for (const hikquad::live::Frame& frame : set.frames) {
+                    sink->pushCamera(frame.camera_index, frame.raw, frame.format);
+                }
+            }
             if (engine) {
                 record.stitch_begin_ns = hikquad::live::monotonicNowNs();
                 std::string stitch_error;

@@ -34,6 +34,8 @@
 #include <opencv2/imgproc.hpp>
 
 #include "hikquad/calib_io.hpp"
+#include "hikquad/live/gain.hpp"
+#include "hikquad/live/stitch_validate.hpp"
 #include "hikquad/lut.hpp"
 
 #include "gpu_stitch_internal.hpp"
@@ -73,6 +75,16 @@ cv::Mat weightFromLut(const hikquad::Lut& lut) {
     cv::Mat weight;
     mask.convertTo(weight, CV_32F, 1.0 / 255.0);
     return weight;
+}
+
+/// weight_motion.bin lives next to weight.bin (lut_dir when set); an absolute
+/// alt_weight_file is shared by all cameras.
+std::string altWeightPath(const StitchConfig& config, int camera) {
+    const fs::path alt(config.adaptive_feather.alt_weight_file);
+    if (alt.is_absolute()) {
+        return alt.string();
+    }
+    return (fs::path(lutRoot(config)) / ("camera_" + std::to_string(camera)) / alt).string();
 }
 
 /// Maps PixerFormat Bayer names to the physical 2x2 layout used by the kernel.
@@ -164,6 +176,7 @@ struct GpuStitchEngine::Impl {
     bool use_texture = true;
     bool use_roi = true;
     bool divide_weights = false;
+    bool divide_weights_motion = false;
     int num_streams = 1;
     int ring_slots = 2;
     // Which upload/demosaic stream each camera runs on (balanced by ROI area).
@@ -177,10 +190,12 @@ struct GpuStitchEngine::Impl {
 
     struct Camera {
         ushort2* d_map = nullptr;
-        float* d_weight = nullptr;
+        float* d_weight = nullptr;         // rest set (weight.bin)
+        float* d_weight_motion = nullptr;  // adaptive set (weight_motion.bin), or null
         uchar4* d_image = nullptr;
         std::size_t image_pitch = 0;
         cudaTextureObject_t texture = 0;
+        std::uint8_t* d_gain = nullptr;   // 768-byte BGR gain table (gain.json), or null
         std::uint8_t* d_bayer = nullptr;  // full-frame demosaic staging, pitch == src_w
         std::uint8_t* d_bgr = nullptr;    // 3-byte ROI staging for BGR inputs
         std::size_t bgr_pitch = 0;
@@ -197,6 +212,9 @@ struct GpuStitchEngine::Impl {
     };
     std::vector<Camera> cameras;
     std::vector<cv::Mat> rgb_scratch;  // RGB8 input -> BGR conversion buffer
+    // Linear-light per-camera gain from the offline optimizer (gain.json).
+    // All-identity when the file is absent, so the no-gain path is unchanged.
+    GainTables gain;
     // Debug: HIKQUAD_GPU_DUMP_IMAGE=<path> writes camera 0's texture-ready BGRX
     // buffer (post demosaic / post bgr->bgrx) on the first stitch call.
     const char* debug_dump_image = nullptr;
@@ -204,6 +222,13 @@ struct GpuStitchEngine::Impl {
 
     gpu::CameraBuffers* d_cam_buffers = nullptr;
     float* d_inv_weight_sum = nullptr;
+    float* d_inv_weight_sum_motion = nullptr;
+    // Host mirror of the kernel's per-camera table. adaptive-feather switches
+    // rewrite the weight pointer for the affected frame and re-upload only this
+    // tiny table; the map/image/texture pointers never change.
+    std::vector<gpu::CameraBuffers> cam_table;
+    std::unique_ptr<MotionFeatherGate> gate;
+    bool adaptive_active = false;
 
     uchar3* d_out = nullptr;
     std::size_t out_bytes = 0;
@@ -239,9 +264,17 @@ struct GpuStitchEngine::Impl {
                 (void)cudaFree(cam.d_weight);
                 cam.d_weight = nullptr;
             }
+            if (cam.d_weight_motion != nullptr) {
+                (void)cudaFree(cam.d_weight_motion);
+                cam.d_weight_motion = nullptr;
+            }
             if (cam.d_image != nullptr) {
                 (void)cudaFree(cam.d_image);
                 cam.d_image = nullptr;
+            }
+            if (cam.d_gain != nullptr) {
+                (void)cudaFree(cam.d_gain);
+                cam.d_gain = nullptr;
             }
             if (cam.d_bayer != nullptr) {
                 (void)cudaFree(cam.d_bayer);
@@ -269,6 +302,15 @@ struct GpuStitchEngine::Impl {
             (void)cudaFree(d_inv_weight_sum);
             d_inv_weight_sum = nullptr;
         }
+        if (d_inv_weight_sum_motion != nullptr) {
+            (void)cudaFree(d_inv_weight_sum_motion);
+            d_inv_weight_sum_motion = nullptr;
+        }
+        cam_table.clear();
+        gate.reset();
+        adaptive_active = false;
+        divide_weights = false;
+        divide_weights_motion = false;
         if (d_out != nullptr) {
             (void)cudaFree(d_out);
             d_out = nullptr;
@@ -477,10 +519,31 @@ struct GpuStitchEngine::Impl {
         const std::size_t pixels = static_cast<std::size_t>(out_w) * static_cast<std::size_t>(out_h);
         const int64_t src_bytes = static_cast<int64_t>(src_w) * src_h;
 
+        // Adaptive feather: a second, wider weight set from weight_motion.bin.
+        // Missing files are not fatal: warn and keep the single rest set.
+        bool adaptive_enabled = config.adaptive_feather.enabled;
+        if (adaptive_enabled) {
+            for (int camera = 0; camera < camera_count; ++camera) {
+                const std::string alt_path = altWeightPath(config, camera);
+                if (!fs::exists(alt_path)) {
+                    std::fprintf(stderr,
+                                 "WARN GpuStitchEngine: stitch.adaptive_feather: %s is missing; "
+                                 "falling back to the single rest weight set\n",
+                                 alt_path.c_str());
+                    adaptive_enabled = false;
+                    break;
+                }
+            }
+        }
+
         cameras.resize(static_cast<std::size_t>(camera_count));
         rgb_scratch.resize(static_cast<std::size_t>(camera_count));
+        InvalidWeightMapReport invalid_weights;
         cv::Mat weight_sum = cv::Mat::zeros(out_h, out_w, CV_32F);
+        cv::Mat weight_sum_motion = cv::Mat::zeros(out_h, out_w, CV_32F);
         std::vector<cv::Mat> host_weights(static_cast<std::size_t>(camera_count));
+        std::vector<cv::Mat> host_motion_weights(
+            adaptive_enabled ? static_cast<std::size_t>(camera_count) : 0);
 
         // 2. Load every LUT/weight, upload it once, derive the source ROI the
         //    maps can actually touch.
@@ -572,7 +635,47 @@ struct GpuStitchEngine::Impl {
                     return false;
                 }
             }
+            // Hardening: a positive weight naming an out-of-range sample would
+            // be clamped to the sensor border and leak border colour into the
+            // seam. Scan before the maps are quantized/ROI-limited.
+            scanInvalidWeightMap(camera, lut.mapx, lut.mapy, &weight,
+                                 config.allow_invalid_weight_map, &invalid_weights);
             cv::add(weight_sum, weight, weight_sum);
+
+            if (adaptive_enabled) {
+                const std::string alt_path = altWeightPath(config, camera);
+                cv::Mat& alt = host_motion_weights[static_cast<std::size_t>(camera)];
+                try {
+                    alt = hikquad::readWeightBin(alt_path, camera);
+                } catch (const std::exception& e) {
+                    setError(error, "GpuStitchEngine: cannot read " + alt_path + ": " + e.what());
+                    return false;
+                }
+                if (alt.size() != cv::Size(out_w, out_h)) {
+                    setError(error, "GpuStitchEngine: motion weight geometry mismatch for camera " +
+                                        std::to_string(camera));
+                    return false;
+                }
+                if (alt.type() != CV_32F) {
+                    alt.convertTo(alt, CV_32F);
+                }
+                if (!cv::checkRange(alt)) {
+                    setError(error, "GpuStitchEngine: " + alt_path +
+                                        " contains non-finite weights");
+                    return false;
+                }
+                double alt_min = 0.0;
+                double alt_max = 0.0;
+                cv::minMaxLoc(alt, &alt_min, &alt_max);
+                if (alt_min < 0.0) {
+                    setError(error, "GpuStitchEngine: " + alt_path +
+                                        " contains negative weights (unsupported on GPU)");
+                    return false;
+                }
+                scanInvalidWeightMap(camera, lut.mapx, lut.mapy, &alt,
+                                     config.allow_invalid_weight_map, &invalid_weights);
+                cv::add(weight_sum_motion, alt, weight_sum_motion);
+            }
 
             // Interleaved float2 map + weight upload, plus the ROI the maps use.
             std::vector<float2> map(pixels);
@@ -644,6 +747,19 @@ struct GpuStitchEngine::Impl {
                         "cudaMemcpy(weight)", error)) {
                 return false;
             }
+            if (adaptive_enabled) {
+                const cv::Mat& alt = host_motion_weights[static_cast<std::size_t>(camera)];
+                if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&cam.d_weight_motion),
+                                       pixels * sizeof(float)),
+                            "cudaMalloc(weight_motion)", error)) {
+                    return false;
+                }
+                if (!cudaOk(cudaMemcpy(cam.d_weight_motion, alt.data, pixels * sizeof(float),
+                                       cudaMemcpyHostToDevice),
+                            "cudaMemcpy(weight_motion)", error)) {
+                    return false;
+                }
+            }
             if (!cudaOk(cudaMallocPitch(reinterpret_cast<void**>(&cam.d_image), &cam.image_pitch,
                                         static_cast<std::size_t>(src_w) * 4U,
                                         static_cast<std::size_t>(src_h)),
@@ -674,11 +790,58 @@ struct GpuStitchEngine::Impl {
             }
         }
 
+        // 2b. Hardening verdict: refusing to start is the safe default; the
+        //     opt-in downgrade zeroed those weights above and renormalizes below.
+        if (invalid_weights.total != 0) {
+            if (!config.allow_invalid_weight_map) {
+                setError(error, "GpuStitchEngine: " + describeInvalidWeightMap(invalid_weights) +
+                                    ". Refusing to stitch: an out-of-range sample would be "
+                                    "clamped to the sensor border and corrupt the seam. Set "
+                                    "stitch.allow_invalid_weight_map=true to zero those weights "
+                                    "and renormalize instead.");
+                return false;
+            }
+            std::fprintf(stderr,
+                         "WARN GpuStitchEngine: allow_invalid_weight_map: zeroed weights for %s\n",
+                         describeInvalidWeightMap(invalid_weights).c_str());
+        }
+
+        // 2c. Per-camera linear-light gain table (gain.json), uploaded once.
+        {
+            std::string gain_error;
+            if (!loadGainTables(lutRoot(config), camera_count, &gain, &gain_error)) {
+                setError(error, "GpuStitchEngine: " + gain_error);
+                return false;
+            }
+            for (int camera = 0; camera < camera_count; ++camera) {
+                const CameraGain& table = gain.cameras[static_cast<std::size_t>(camera)];
+                if (table.identity) {
+                    continue;
+                }
+                Camera& cam = cameras[static_cast<std::size_t>(camera)];
+                if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&cam.d_gain), 768U),
+                            "cudaMalloc(gain table)", error)) {
+                    return false;
+                }
+                if (!cudaOk(cudaMemcpy(cam.d_gain, table.data(), 768U, cudaMemcpyHostToDevice),
+                            "cudaMemcpy(gain table)", error)) {
+                    return false;
+                }
+            }
+        }
+
         // 3. The kernel skips zero weights and does not divide when the LUT
         //    weights already sum to 1 for every output pixel.
         double sum_min = 0.0;
         double sum_max = 0.0;
         cv::minMaxLoc(weight_sum, &sum_min, &sum_max);
+        const std::size_t holes = countWeightHoles(weight_sum);
+        if (holes != 0) {
+            std::fprintf(stderr,
+                         "WARN GpuStitchEngine: %zu output pixels are not covered by any camera "
+                         "(rendered black)\n",
+                         holes);
+        }
         if (std::fabs(sum_min - 1.0) <= 1e-4 && std::fabs(sum_max - 1.0) <= 1e-4) {
             divide_weights = false;
         } else {
@@ -701,6 +864,43 @@ struct GpuStitchEngine::Impl {
                                    cudaMemcpyHostToDevice),
                         "cudaMemcpy(inv_weight_sum)", error)) {
                 return false;
+            }
+        }
+
+        if (adaptive_enabled) {
+            double motion_min = 0.0;
+            double motion_max = 0.0;
+            cv::minMaxLoc(weight_sum_motion, &motion_min, &motion_max);
+            const std::size_t motion_holes = countWeightHoles(weight_sum_motion);
+            if (motion_holes != 0) {
+                std::fprintf(stderr,
+                             "WARN GpuStitchEngine: %zu output pixels are not covered by the "
+                             "adaptive motion weights (rendered black)\n",
+                             motion_holes);
+            }
+            if (std::fabs(motion_min - 1.0) <= 1e-4 && std::fabs(motion_max - 1.0) <= 1e-4) {
+                divide_weights_motion = false;
+            } else {
+                divide_weights_motion = true;
+                std::vector<float> inv(pixels);
+                for (int y = 0; y < out_h; ++y) {
+                    const float* sums = weight_sum_motion.ptr<float>(y);
+                    for (int x = 0; x < out_w; ++x) {
+                        const float sum = sums[x];
+                        inv[static_cast<std::size_t>(y) * out_w + x] =
+                            (sum > 1e-6F) ? (1.0F / sum) : 0.0F;
+                    }
+                }
+                if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&d_inv_weight_sum_motion),
+                                       pixels * sizeof(float)),
+                            "cudaMalloc(inv_weight_sum_motion)", error)) {
+                    return false;
+                }
+                if (!cudaOk(cudaMemcpy(d_inv_weight_sum_motion, inv.data(),
+                                       pixels * sizeof(float), cudaMemcpyHostToDevice),
+                            "cudaMemcpy(inv_weight_sum_motion)", error)) {
+                    return false;
+                }
             }
         }
 
@@ -744,18 +944,18 @@ struct GpuStitchEngine::Impl {
             return false;
         }
         {
-            std::vector<gpu::CameraBuffers> table(static_cast<std::size_t>(camera_count));
+            cam_table.assign(static_cast<std::size_t>(camera_count), gpu::CameraBuffers{});
             for (int camera = 0; camera < camera_count; ++camera) {
                 const Camera& cam = cameras[static_cast<std::size_t>(camera)];
-                gpu::CameraBuffers& entry = table[static_cast<std::size_t>(camera)];
+                gpu::CameraBuffers& entry = cam_table[static_cast<std::size_t>(camera)];
                 entry.map = cam.d_map;
                 entry.weight = cam.d_weight;
                 entry.image = cam.d_image;
                 entry.image_pitch = cam.image_pitch;
                 entry.texture = cam.texture;
             }
-            if (!cudaOk(cudaMemcpy(d_cam_buffers, table.data(),
-                                   sizeof(gpu::CameraBuffers) * table.size(),
+            if (!cudaOk(cudaMemcpy(d_cam_buffers, cam_table.data(),
+                                   sizeof(gpu::CameraBuffers) * cam_table.size(),
                                    cudaMemcpyHostToDevice),
                         "cudaMemcpy(camera table)", error)) {
                 return false;
@@ -812,11 +1012,16 @@ struct GpuStitchEngine::Impl {
             (void)cudaGetDeviceProperties(&properties, gpu.device_id);
             std::fprintf(stderr,
                          "GPUSTITCH: device=%s cc=%d.%d sm=%d sample=%s roi=%d streams=%d "
-                         "divide=%d ring=%d src=%dx%d out=%dx%d cams=%d\n",
+                         "divide=%d ring=%d src=%dx%d out=%dx%d cams=%d adaptive=%d\n",
                          properties.name, properties.major, properties.minor,
                          properties.multiProcessorCount, use_texture ? "texture" : "ldg",
                          use_roi ? 1 : 0, num_streams, divide_weights ? 1 : 0, ring_slots, src_w,
-                         src_h, out_w, out_h, camera_count);
+                         src_h, out_w, out_h, camera_count, adaptive_enabled ? 1 : 0);
+        }
+        adaptive_active = adaptive_enabled;
+        gate.reset();
+        if (adaptive_enabled) {
+            gate = std::make_unique<MotionFeatherGate>(config.adaptive_feather);
         }
         return true;
     }
@@ -893,6 +1098,34 @@ struct GpuStitchEngine::Impl {
                 setError(error, "GpuStitchEngine: camera " + std::to_string(camera) +
                                     " raw has unsupported channel count");
                 return false;
+            }
+        }
+
+        // Adaptive feather: decide the weight set before the fused launch. A
+        // transition rewrites the per-camera weight pointer in the tiny host
+        // table and re-uploads only that table (64 bytes/camera); the map,
+        // image and texture pointers are untouched.
+        if (gate) {
+            MotionSample sample;
+            if (gate->update(set, &sample) && sample.valid && sample.switched) {
+                const bool motion = sample.motion_active;
+                for (int camera = 0; camera < camera_count; ++camera) {
+                    const Camera& cam = cameras[static_cast<std::size_t>(camera)];
+                    cam_table[static_cast<std::size_t>(camera)].weight =
+                        motion ? cam.d_weight_motion : cam.d_weight;
+                }
+                if (!cudaOk(cudaMemcpy(d_cam_buffers, cam_table.data(),
+                                       sizeof(gpu::CameraBuffers) * cam_table.size(),
+                                       cudaMemcpyHostToDevice),
+                            "cudaMemcpy(camera table switch)", error)) {
+                    return false;
+                }
+                std::fprintf(stderr,
+                             "INFO GpuStitchEngine: adaptive_feather -> %s (motion=%.5f, "
+                             "threshold=%.5f, baseline=%.5f, hysteresis=%d)\n",
+                             motion ? "motion" : "rest", sample.mean,
+                             sample.threshold, sample.baseline,
+                             config.adaptive_feather.hysteresis_frames);
             }
         }
 
@@ -982,7 +1215,7 @@ struct GpuStitchEngine::Impl {
                 status = gpu::launchDemosaic(
                     cam.d_bayer, src_w, src_h, static_cast<std::size_t>(src_w), cam.d_image,
                     cam.image_pitch, cam.x0, cam.y0, roi_w, roi_h,
-                    bayerPattern(frame.format), stream);
+                    bayerPattern(frame.format), cam.d_gain, stream);
                 if (!cudaOk(status, "demosaic kernel", error)) {
                     return false;
                 }
@@ -1054,7 +1287,7 @@ struct GpuStitchEngine::Impl {
                 }
                 status = gpu::launchBgrToBgrx(cam.d_bgr, cam.bgr_pitch, cam.d_image,
                                               cam.image_pitch, cam.x0, cam.y0, roi_w, roi_h,
-                                              cam.x0, stream);
+                                              cam.x0, cam.d_gain, stream);
                 if (!cudaOk(status, "bgr->bgrx kernel", error)) {
                     return false;
                 }
@@ -1095,7 +1328,10 @@ struct GpuStitchEngine::Impl {
         if (timing) {
             (void)cudaEventRecord(ev_fused_begin, compute);
         }
-        const float* inv = divide_weights ? d_inv_weight_sum : nullptr;
+        const bool motion_weights_active = gate != nullptr && gate->motionActive();
+        const float* inv = motion_weights_active
+                               ? (divide_weights_motion ? d_inv_weight_sum_motion : nullptr)
+                               : (divide_weights ? d_inv_weight_sum : nullptr);
         cudaError_t status = gpu::launchFusedRemapBlend(
             d_cam_buffers, camera_count, out_w, out_h, src_w, src_h, use_texture, inv, d_out,
             compute);

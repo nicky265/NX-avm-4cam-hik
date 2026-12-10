@@ -76,6 +76,41 @@ void run() {
     wrong_out.out_height = 256;
     CHECK_THROWS_WITH(hikquad::live::validateLiveConfig(wrong_out), "but output is");
 
+    // auto_exposure{} is opt-in: every existing config keeps AE disabled, and
+    // only the dedicated AE config enables the master/slave controller.
+    CHECK(!config.auto_exposure.enabled);
+    const std::string ae_path = std::string(kRoot) + "/config/live-avm-ae-3072x768.json";
+    hikquad::live::LiveConfig ae = hikquad::live::loadLiveConfig(ae_path);
+    CHECK(ae.auto_exposure.enabled);
+    CHECK(ae.auto_exposure.mode == "oneshot");
+    CHECK(ae.auto_exposure.master_index == 0);
+    CHECK(ae.auto_exposure.target_luma == 90.0);
+    CHECK(ae.auto_exposure.exposure_min_us == 2000.0);
+    CHECK(ae.auto_exposure.exposure_max_us == 25000.0);
+    CHECK(ae.auto_exposure.gain_min_db == 0.0);
+    CHECK(ae.auto_exposure.gain_max_db == 23.5);
+    CHECK(ae.auto_exposure.update_interval_ms == 1500);
+    CHECK(ae.auto_exposure.kp == 0.35);
+    CHECK(ae.auto_exposure.ki == 0.05);
+    // Ship value is the measured 9% frontier (0.5% is physically unreachable
+    // with target_luma 90 in this room; see docs/AUTO-EXPOSURE.md).
+    CHECK(ae.auto_exposure.saturation_limit == 0.09);
+    // 2026-12-10: oneshot locks after startup, so motion-aware exposure is
+    // off by default and must stay off in the shipped config.
+    CHECK(!ae.auto_exposure.motion_aware);
+    CHECK(!ae.auto_exposure.rerun_enabled);
+    CHECK(ae.auto_exposure.rerun_frac == 0.05);
+    CHECK(ae.auto_exposure.rerun_seconds == 5.0);
+    CHECK(ae.auto_exposure.rerun_max == 3);
+    CHECK(ae.auto_exposure.motion_exposure_max_us == 15000.0);
+    CHECK(ae.auto_exposure.motion_recover_frames == 20);
+    CHECK(ae.auto_exposure.motion_threshold == 3.0);
+    CHECK(ae.auto_exposure.per_camera_offset_db.size() == 4);
+    CHECK(ae.camera.fps == 10.0);
+    CHECK(ae.camera.exposure_us == 15000.0);
+    CHECK(ae.display.port == 8092);
+    hikquad::live::validateLiveConfig(ae);
+
     // findDefaultLiveConfigPath() resolves from the repository working dir.
     CHECK(!hikquad::live::findDefaultLiveConfigPath().empty());
 }

@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -30,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <new>
 #include <fstream>
 #include <sstream>
@@ -39,10 +41,19 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "hikquad/calib_io.hpp"
 #include "hikquad/live/frame.hpp"
 #include "hikquad/live/stitch.hpp"
+#include "hikquad/live/stitch_gpu.hpp"
+#include "hikquad/live/stitch_validate.hpp"
 #include "hikquad/lut.hpp"
 #include "hikquad/stitcher.hpp"
+
+#ifdef HIK_QUAD_ENABLE_CUDA
+#include <cuda_runtime.h>
+
+#include "../src/live/gpu/gpu_stitch_internal.hpp"
+#endif
 
 // ---------------------------------------------------------------------------
 // Heap allocation counter: interposing the libc allocator plus operator new.
@@ -68,6 +79,7 @@ void* __libc_realloc(void*, size_t);
 void* __libc_memalign(size_t, size_t);
 void __libc_free(void*);
 }
+
 
 }  // namespace
 
@@ -152,6 +164,7 @@ struct Stats {
     double min = 0.0;
     double p50 = 0.0;
     double p95 = 0.0;
+    double max = 0.0;
     double mean = 0.0;
 
     static Stats from(std::vector<double> samples) {
@@ -161,6 +174,7 @@ struct Stats {
         }
         std::sort(samples.begin(), samples.end());
         stats.min = samples.front();
+        stats.max = samples.back();
         stats.p50 = samples[samples.size() / 2];
         stats.p95 = samples[std::min(samples.size() - 1, static_cast<size_t>(samples.size() * 0.95))];
         double sum = 0.0;
@@ -257,6 +271,24 @@ double litFraction(const cv::Mat& image) {
     return static_cast<double>(cv::countNonZero(gray)) / static_cast<double>(gray.total());
 }
 
+/// AVM run-directory mode: stitch straight from an avm_pipeline run directory
+/// (camera_k/{intrinsics.yml,lut.bin,weight.bin,gain.json}) instead of the
+/// 2048x512 dev calibration the legacy mode below is pinned to.
+struct AvmOptions {
+    bool enabled = false;
+    std::string lut_root;
+    std::string calib;
+    int out_width = 0;
+    int out_height = 0;
+    std::string frames_dir = "data/replay/fullres_frames";
+    int iterations = 30;
+    int warmup = 3;
+    std::string backend = "cpu";
+    std::string save_path;
+    std::string json_path;
+    bool allow_invalid_weight_map = false;
+};
+
 struct Options {
     int warmup = 10;
     std::string normalize_lut_out;
@@ -265,6 +297,7 @@ struct Options {
     std::string frames_dir = "data/replay/fullres_frames";
     std::string calibration_dir = "../Calibration/2026-12-3_1";
     std::string json_path;
+    AvmOptions avm;
 };
 
 bool parseArgs(int argc, char** argv, Options& options) {
@@ -291,6 +324,7 @@ bool parseArgs(int argc, char** argv, Options& options) {
             const char* value = next("--frames");
             if (value == nullptr) return false;
             options.frames_dir = value;
+            options.avm.frames_dir = value;
         } else if (arg == "--calibration") {
             const char* value = next("--calibration");
             if (value == nullptr) return false;
@@ -299,15 +333,68 @@ bool parseArgs(int argc, char** argv, Options& options) {
             const char* value = next("--normalize-lut");
             if (value == nullptr) return false;
             options.normalize_lut_out = value;
+        } else if (arg == "--lut-root") {
+            const char* value = next("--lut-root");
+            if (value == nullptr) return false;
+            options.avm.enabled = true;
+            options.avm.lut_root = value;
+        } else if (arg == "--calib") {
+            const char* value = next("--calib");
+            if (value == nullptr) return false;
+            options.avm.enabled = true;
+            options.avm.calib = value;
+        } else if (arg == "--out-width") {
+            const char* value = next("--out-width");
+            if (value == nullptr) return false;
+            options.avm.enabled = true;
+            options.avm.out_width = std::atoi(value);
+        } else if (arg == "--out-height") {
+            const char* value = next("--out-height");
+            if (value == nullptr) return false;
+            options.avm.enabled = true;
+            options.avm.out_height = std::atoi(value);
+        } else if (arg == "--iterations") {
+            const char* value = next("--iterations");
+            if (value == nullptr) return false;
+            options.avm.enabled = true;
+            options.avm.iterations = std::max(1, std::atoi(value));
+            options.iters = options.avm.iterations;
+        } else if (arg == "--backend") {
+            const char* value = next("--backend");
+            if (value == nullptr) return false;
+            options.avm.enabled = true;
+            options.avm.backend = value;
+        } else if (arg == "--allow-invalid-weight-map") {
+            options.avm.enabled = true;
+            options.avm.allow_invalid_weight_map = true;
+        } else if (arg == "--save") {
+            const char* value = next("--save");
+            if (value == nullptr) return false;
+            options.avm.enabled = true;
+            options.avm.save_path = value;
         } else if (arg == "--json") {
             const char* value = next("--json");
             if (value == nullptr) return false;
             options.json_path = value;
+            options.avm.json_path = value;
         } else if (arg == "-h" || arg == "--help") {
             std::printf(
                 "usage: bench_stitch [--iters N] [--warmup N] [--bayer] [--frames DIR]\n"
                 "                    [--calibration DIR] [--json PATH]\n"
                 "                    [--normalize-lut OUTDIR]\n"
+                "       bench_stitch --lut-root DIR [--calib DIR] [--out-width W]\n"
+                "                    [--out-height H] [--frames DIR] [--iterations N]\n"
+                "                    [--warmup N] [--backend cpu|gpu] [--save PNG]\n"
+                "                    [--json PATH]\n"
+                "  The --lut-root form benchmarks an avm_pipeline run directory: LUT,\n"
+                "  weights and gain.json all come from DIR/camera_k/, intrinsics from\n"
+                "  --calib (defaults to DIR). Output size is inferred from the LUT\n"
+                "  header; 3072x2048 stills are centre-cropped to the calibrated size\n"
+                "  and mosaic'd to BayerRG8 so demosaic is included. Reports stitch_ms\n"
+                "  (p50/p95/max), upload_ms, total_ms, per-frame ms, active-camera\n"
+                "  statistics, and writes one PNG with --save.\n"
+                "  --allow-invalid-weight-map mirrors stitch.allow_invalid_weight_map:\n"
+                "  without it, a LUT whose weight>0 sits on a map=-1 pixel is rejected.\n"
                 "  --normalize-lut writes camera_N/{lut.bin,weight.bin} with unit-sum\n"
                 "  weights to OUTDIR (input is left untouched) and exits.\n");
             return false;
@@ -394,6 +481,409 @@ void printStats(const char* label, const Stats& stats, const char* unit = "ms") 
                 stats.p50, stats.p95, stats.mean, unit);
 }
 
+// ---------------------------------------------------------------------------
+// AVM run-directory benchmark mode.
+// ---------------------------------------------------------------------------
+struct AvmActiveStats {
+    long long pixels = 0;
+    long long invalid_weight_map = 0;
+    std::array<long long, 9> hist{};
+    double mean = 0.0;
+};
+
+cv::Mat cropTo(const cv::Mat& image, int width, int height) {
+    if (image.cols == width && image.rows == height) {
+        return image;
+    }
+    if (image.cols < width || image.rows < height) {
+        return cv::Mat();
+    }
+    const int x0 = (image.cols - width) / 2;
+    const int y0 = (image.rows - height) / 2;
+    return image(cv::Rect(x0, y0, width, height));
+}
+
+/// How many cameras contribute to each output pixel. This is the geometric
+/// "active camera count": weights are already truncated (w < 1e-3 -> 0) by the
+/// offline blend, so a seam-optimised LUT typically has 1-2 active cameras per
+/// pixel while a pure ramp has 2-3. More active cameras means more texture/LDG
+/// samplers per output pixel.
+/// Fallback for run directories written without weight.bin: 0/1 weights from
+/// the valid map (same rule as apps/hik_quad_stitch.cpp). The engine then
+/// renormalizes, so this is only for LUT-only timing runs.
+cv::Mat avmWeightFromLut(const hikquad::Lut& lut) {
+    cv::Mat weight(lut.mapx.size(), CV_32F, cv::Scalar(0.0F));
+    for (int y = 0; y < lut.mapx.rows; ++y) {
+        const float* mx = lut.mapx.ptr<float>(y);
+        const float* my = lut.mapy.ptr<float>(y);
+        float* w = weight.ptr<float>(y);
+        for (int x = 0; x < lut.mapx.cols; ++x) {
+            w[x] = (mx[x] >= 0.0F && my[x] >= 0.0F) ? 1.0F : 0.0F;
+        }
+    }
+    return weight;
+}
+
+bool measureActiveCameras(const std::string& lut_root, int cameras, int out_w, int out_h,
+                          AvmActiveStats* stats, std::string* error) {
+    std::vector<unsigned char> active(static_cast<size_t>(out_w) * static_cast<size_t>(out_h), 0);
+    for (int camera = 0; camera < cameras; ++camera) {
+        const std::string dir = lut_root + "/camera_" + std::to_string(camera);
+        try {
+            hikquad::Lut lut = hikquad::readLutBin(dir + "/lut.bin", camera);
+            cv::Mat weight;
+            if (std::filesystem::exists(dir + "/weight.bin")) {
+                weight = hikquad::readWeightBin(dir + "/weight.bin", camera);
+            } else {
+                weight = avmWeightFromLut(lut);
+            }
+            if (weight.rows != out_h || weight.cols != out_w) {
+                continue;
+            }
+            hikquad::live::InvalidWeightMapReport invalid;
+            stats->invalid_weight_map += static_cast<long long>(hikquad::live::scanInvalidWeightMap(
+                camera, lut.mapx, lut.mapy, &weight, false, &invalid));
+            for (int y = 0; y < out_h; ++y) {
+                const float* row = weight.ptr<float>(y);
+                unsigned char* acc = active.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w);
+                for (int x = 0; x < out_w; ++x) {
+                    if (row[x] >= 1e-3F) {
+                        ++acc[x];
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            if (error != nullptr) {
+                *error = std::string("active-camera scan: ") + e.what();
+            }
+            return false;
+        }
+    }
+    double sum = 0.0;
+    for (const unsigned char count : active) {
+        ++stats->hist[std::min<size_t>(static_cast<size_t>(count), stats->hist.size() - 1)];
+        sum += static_cast<double>(count);
+    }
+    stats->pixels = static_cast<long long>(active.size());
+    stats->mean = stats->pixels == 0 ? 0.0 : sum / static_cast<double>(stats->pixels);
+    return true;
+}
+
+int runAvmBench(AvmOptions options) {
+    namespace fs = std::filesystem;
+
+    if (options.lut_root.empty()) {
+        std::fprintf(stderr, "error: --lut-root DIR is required\n");
+        return 2;
+    }
+    const std::string lut_root = options.lut_root;
+    const std::string calib = options.calib.empty() ? lut_root : options.calib;
+    const std::string backend = options.backend == "gpu" ? "gpu" : "cpu";
+    if (backend == "gpu") {
+#ifdef HIK_QUAD_ENABLE_CUDA
+        if (!hikquad::live::gpuStitchAvailable()) {
+            std::fprintf(stderr, "error: --backend gpu requested but the GPU engine is unavailable: %s\n",
+                         hikquad::live::gpuStitchUnavailableReason().c_str());
+            return 2;
+        }
+#else
+        std::fprintf(stderr, "error: this build has no CUDA backend (HIK_QUAD_ENABLE_CUDA=OFF)\n");
+        return 2;
+#endif
+    }
+    if (options.iterations < 1) {
+        std::fprintf(stderr, "error: --iterations must be >= 1\n");
+        return 2;
+    }
+
+    int cameras = 0;
+    while (cameras < 8 &&
+           fs::exists(fs::path(lut_root) / ("camera_" + std::to_string(cameras)) / "lut.bin")) {
+        ++cameras;
+    }
+    if (cameras == 0) {
+        std::fprintf(stderr, "error: %s holds no camera_*/lut.bin\n", lut_root.c_str());
+        return 2;
+    }
+
+    hikquad::Lut lut0;
+    try {
+        lut0 = hikquad::readLutBin((fs::path(lut_root) / "camera_0" / "lut.bin").string(), 0);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: cannot read camera_0/lut.bin: %s\n", e.what());
+        return 2;
+    }
+    int out_w = options.out_width > 0 ? options.out_width : lut0.width;
+    int out_h = options.out_height > 0 ? options.out_height : lut0.height;
+    if (out_w != lut0.width || out_h != lut0.height) {
+        std::fprintf(stderr,
+                     "error: --out-width/--out-height %dx%d do not match the LUT header %dx%d\n",
+                     out_w, out_h, lut0.width, lut0.height);
+        return 2;
+    }
+    if (out_w % 2 != 0) {
+        // The fused kernel is a flat 1D map over out_w*out_h, and demosaic is
+        // 2x2 aligned, so any size works; only the texture sampler benefits from
+        // even dimensions. Keep the note instead of failing.
+        std::fprintf(stderr, "note: out_width=%d is odd; supported, texture paths prefer even\n",
+                     out_w);
+    }
+
+    int src_w = 0;
+    int src_h = 0;
+    try {
+        const hikquad::Intrinsics intrinsics = hikquad::readIntrinsicsYml(
+            (fs::path(calib) / "camera_0" / "intrinsics.yml").string());
+        src_w = intrinsics.width;
+        src_h = intrinsics.height;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "error: cannot read %s/camera_0/intrinsics.yml: %s\n", calib.c_str(),
+                     e.what());
+        return 2;
+    }
+
+    std::vector<hikquad::live::Frame> frames(static_cast<size_t>(cameras));
+    std::vector<std::string> frame_paths;
+    for (int camera = 0; camera < cameras; ++camera) {
+        const std::string path =
+            (fs::path(options.frames_dir) / ("cam" + std::to_string(camera) + ".png")).string();
+        const cv::Mat image = cv::imread(path, cv::IMREAD_COLOR);
+        if (image.empty()) {
+            std::fprintf(stderr, "error: cannot read frame %s\n", path.c_str());
+            return 2;
+        }
+        const cv::Mat cropped = cropTo(image, src_w, src_h);
+        if (cropped.empty()) {
+            std::fprintf(stderr, "error: %s is %dx%d but the calibration expects %dx%d\n",
+                         path.c_str(), image.cols, image.rows, src_w, src_h);
+            return 2;
+        }
+        hikquad::live::Frame& frame = frames[static_cast<size_t>(camera)];
+        frame.camera_index = camera;
+        frame.sequence = 0;
+        frame.width = static_cast<std::uint32_t>(src_w);
+        frame.height = static_cast<std::uint32_t>(src_h);
+        frame.format = hikquad::live::PixelFormat::BayerRG8;
+        frame.raw = mosaicBayerRG8(cropped);
+        frame_paths.push_back(path);
+    }
+    hikquad::live::SyncedSet set;
+    set.index = 0;
+    set.frames = frames;
+    set.pair_ok = true;
+    set.skew_ms = 0.0;
+
+    hikquad::live::StitchConfig config;
+    config.camera_count = cameras;
+    config.source_width = src_w;
+    config.source_height = src_h;
+    config.out_width = out_w;
+    config.out_height = out_h;
+    config.calibration_dir = calib;
+    config.lut_dir = lut_root;
+    config.allow_invalid_weight_map = options.allow_invalid_weight_map;
+
+    struct AvmRunResult {
+        bool ok = false;
+        double configure_ms = 0.0;
+        std::vector<double> stitch_ms;
+        std::vector<double> upload_ms;
+        std::vector<double> total_ms;
+        std::vector<double> demosaic_ms;
+        std::vector<double> blend_ms;
+        cv::Mat out;
+        long long checksum = 0;
+    };
+
+    // One configure + warmup + measure pass against a given LUT root. A lambda
+    // so that the PVIG A/B below reuses the exact same code path.
+    auto measure = [&](const std::string& lut_dir, AvmRunResult& result) -> bool {
+        hikquad::live::StitchConfig local_config = config;
+        local_config.lut_dir = lut_dir;
+        std::unique_ptr<hikquad::live::StitchEngine> engine_holder;
+        hikquad::live::CpuStitchEngine* cpu_engine = nullptr;
+        if (backend == "gpu") {
+            hikquad::live::GpuStitchConfig gpu_config;
+            gpu_config.device_id = 0;
+            gpu_config.use_pinned_host = true;
+            gpu_config.streams = 1;
+            engine_holder = hikquad::live::createGpuStitchEngine(gpu_config);
+        } else {
+            auto cpu = std::make_unique<hikquad::live::CpuStitchEngine>();
+            cpu_engine = cpu.get();
+            engine_holder = std::move(cpu);
+        }
+        hikquad::live::StitchEngine* engine = engine_holder.get();
+#ifdef HIK_QUAD_ENABLE_CUDA
+        if (backend == "gpu") {
+            hikquad::live::gpu::gpuInternalSetTimingEnabled(true);
+        }
+#endif
+        std::string error;
+        const auto configure_begin = Clock::now();
+        if (!engine->configure(local_config, &error)) {
+            std::fprintf(stderr, "error: configure failed for %s: %s\n", lut_dir.c_str(),
+                         error.c_str());
+            return false;
+        }
+        result.configure_ms = elapsedMs(configure_begin, Clock::now());
+
+        cv::Mat out;
+        for (int iteration = 0; iteration < options.warmup; ++iteration) {
+            if (!engine->stitch(set, out, &error)) {
+                std::fprintf(stderr, "error: warmup stitch failed: %s\n", error.c_str());
+                return false;
+            }
+        }
+        result.stitch_ms.reserve(static_cast<size_t>(options.iterations));
+        result.upload_ms.reserve(static_cast<size_t>(options.iterations));
+        result.total_ms.reserve(static_cast<size_t>(options.iterations));
+        for (int iteration = 0; iteration < options.iterations; ++iteration) {
+            const auto begin = Clock::now();
+            if (!engine->stitch(set, out, &error)) {
+                std::fprintf(stderr, "error: stitch failed: %s\n", error.c_str());
+                return false;
+            }
+            const double wall = elapsedMs(begin, Clock::now());
+            result.stitch_ms.push_back(wall);
+            if (backend == "gpu") {
+#ifdef HIK_QUAD_ENABLE_CUDA
+                hikquad::live::gpu::GpuStageTimers timers;
+                if (hikquad::live::gpu::gpuInternalLastTimers(&timers) && timers.valid) {
+                    result.upload_ms.push_back(timers.h2d_ms);
+                    result.demosaic_ms.push_back(timers.demosaic_ms);
+                    result.blend_ms.push_back(timers.fused_ms);
+                } else {
+                    result.upload_ms.push_back(0.0);
+                }
+#endif
+            } else {
+                result.upload_ms.push_back(0.0);
+                if (cpu_engine != nullptr) {
+                    const hikquad::live::StitchTimings timings = cpu_engine->lastTimings();
+                    result.demosaic_ms.push_back(timings.demosaic_ms);
+                    result.blend_ms.push_back(timings.blend_ms);
+                }
+            }
+            result.total_ms.push_back(wall);
+        }
+        result.out = out;
+        for (int y = 0; y < out.rows; ++y) {
+            const uchar* row = out.ptr<uchar>(y);
+            for (int x = 0; x < out.cols * out.channels(); ++x) {
+                result.checksum += row[x];
+            }
+        }
+        result.ok = true;
+        return true;
+    };
+
+    AvmRunResult primary;
+    if (!measure(lut_root, primary)) {
+        return 2;
+    }
+    const cv::Mat& out = primary.out;
+    const double configure_ms = primary.configure_ms;
+    const long long checksum = primary.checksum;
+    std::vector<double>& stitch_ms = primary.stitch_ms;
+    std::vector<double>& upload_ms = primary.upload_ms;
+    std::vector<double>& total_ms = primary.total_ms;
+    std::vector<double>& demosaic_ms = primary.demosaic_ms;
+    std::vector<double>& blend_ms = primary.blend_ms;
+
+    AvmActiveStats active;
+    std::string active_error;
+    if (!measureActiveCameras(lut_root, cameras, out_w, out_h, &active, &active_error)) {
+        std::fprintf(stderr, "note: %s\n", active_error.c_str());
+    }
+
+    if (!options.save_path.empty()) {
+        std::filesystem::path parent = fs::path(options.save_path).parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent);
+        }
+        if (!cv::imwrite(options.save_path, out)) {
+            std::fprintf(stderr, "error: cannot write %s\n", options.save_path.c_str());
+        }
+    }
+
+    const Stats stitch_stats = Stats::from(stitch_ms);
+    const Stats upload_stats = Stats::from(upload_ms);
+    const Stats total_stats = Stats::from(total_ms);
+    const Stats h2d_stats = Stats::from(upload_ms);  // h2d == upload for the GPU engine
+    const Stats demosaic_stats = Stats::from(demosaic_ms);
+    const Stats blend_stats = Stats::from(blend_ms);
+    const double fps = stitch_stats.p50 > 0.0 ? 1000.0 / stitch_stats.p50 : 0.0;
+    std::printf("bench_stitch (avm mode)\n");
+    std::printf("  lut-root         %s\n", lut_root.c_str());
+    std::printf("  calibration      %s\n", calib.c_str());
+    std::printf("  backend          %s\n", backend.c_str());
+    std::printf("  cameras          %d\n", cameras);
+    std::printf("  source           %dx%d\n", src_w, src_h);
+    std::printf("  output           %dx%d (%lld px)\n", out_w, out_h,
+                static_cast<long long>(out_w) * out_h);
+    std::printf("  invalid w/map    %lld  (allow_invalid_weight_map=%s)\n",
+                active.invalid_weight_map, options.allow_invalid_weight_map ? "true" : "false");
+    std::printf("  iterations       %d (warmup %d), configure %.1f ms\n", options.iterations,
+                options.warmup, configure_ms);
+    std::printf("  active cameras   mean %.3f  ", active.mean);
+    for (size_t count = 0; count < active.hist.size(); ++count) {
+        if (active.hist[count] == 0) {
+            continue;
+        }
+        std::printf("%zu:%lld(%.1f%%) ", count, active.hist[count],
+                    100.0 * static_cast<double>(active.hist[count]) /
+                        static_cast<double>(active.pixels == 0 ? 1 : active.pixels));
+    }
+    std::printf("\n");
+    printStats("stitch", stitch_stats);
+    printStats("upload", upload_stats);
+    printStats("total", total_stats);
+    if (demosaic_stats.mean != 0.0) {
+        printStats("demosaic", demosaic_stats);
+        printStats("blend", blend_stats);
+    }
+    std::printf("  %-16s %8.2f fps\n", "fps (stitch p50)", fps);
+    if (!options.save_path.empty()) {
+        std::printf("  saved            %s\n", options.save_path.c_str());
+    }
+
+    std::ostringstream json;
+    json.precision(6);
+    json << std::fixed;
+    json << "{\"tool\":\"bench_stitch\",\"mode\":\"avm\",\"lut_root\":\"" << lut_root
+         << "\",\"calibration\":\"" << calib << "\",\"backend\":\"" << backend
+         << "\",\"camera_count\":" << cameras << ",\"source_width\":" << src_w
+         << ",\"source_height\":" << src_h << ",\"out_width\":" << out_w
+         << ",\"out_height\":" << out_h << ",\"iterations\":" << options.iterations
+         << ",\"warmup\":" << options.warmup << ",\"configure_ms\":" << configure_ms << ",\"stitch_ms\":{\"p50\":"
+         << stitch_stats.p50 << ",\"p95\":" << stitch_stats.p95 << ",\"max\":" << stitch_stats.max
+         << ",\"min\":" << stitch_stats.min << ",\"mean\":" << stitch_stats.mean
+         << "},\"upload_ms\":{\"p50\":" << upload_stats.p50 << ",\"p95\":" << upload_stats.p95
+         << "},\"total_ms\":{\"p50\":" << total_stats.p50 << ",\"p95\":" << total_stats.p95
+         << "},\"fps\":" << fps << ",\"per_frame_ms\":[";
+    for (size_t i = 0; i < stitch_ms.size(); ++i) {
+        json << (i == 0 ? "" : ",") << stitch_ms[i];
+    }
+    json << "],\"gpu_stages_ms\":{\"h2d_p50\":" << h2d_stats.p50
+         << ",\"demosaic_p50\":" << demosaic_stats.p50 << ",\"fused_p50\":" << blend_stats.p50
+         << "},\"invalid_weight_map\":" << active.invalid_weight_map
+         << ",\"active_cameras\":{\"mean\":" << active.mean << ",\"pixels\":" << active.pixels
+         << ",\"hist\":[";
+    for (size_t i = 0; i < active.hist.size(); ++i) {
+        json << (i == 0 ? "" : ",") << active.hist[i];
+    }
+    json << "]},\"checksum\":" << checksum << "}";
+    std::printf("  json %s\n", json.str().c_str());
+    if (!options.json_path.empty()) {
+        std::ofstream file(options.json_path);
+        if (file) {
+            file << json.str() << "\n";
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -404,6 +894,11 @@ int main(int argc, char** argv) {
 
     if (!options.normalize_lut_out.empty()) {
         return normalizeLutFiles(options.calibration_dir, options.normalize_lut_out);
+    }
+
+    if (options.avm.enabled) {
+        options.avm.warmup = options.avm.warmup > 0 ? options.avm.warmup : options.warmup;
+        return runAvmBench(options.avm);
     }
 
     constexpr int kCameras = 4;

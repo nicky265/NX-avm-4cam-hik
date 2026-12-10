@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <sstream>
@@ -150,12 +151,119 @@ LiveConfig loadLiveConfig(const std::string& path) {
         config.camera.count = config.camera_count;
     }
 
+    // auto_exposure{} (root-level, or nested inside camera{}). Disabled by
+    // default; see docs/AUTO-EXPOSURE.md for every key.
+    bool ae_motion_threshold_given = false;
+    cv::FileNode auto_exposure = root["auto_exposure"];
+    if (auto_exposure.isNone()) {
+        auto_exposure = camera["auto_exposure"];
+    }
+    if (!auto_exposure.isNone()) {
+        AutoExposureConfig& ae = config.auto_exposure;
+        ae.enabled = boolOr(auto_exposure, "enabled", ae.enabled);
+        ae.mode = lower(stringOr(auto_exposure, "mode", ae.mode));
+        ae.master_index = intOr(auto_exposure, "master_index", ae.master_index);
+        ae.target_luma = numberOr(auto_exposure, "target_luma", ae.target_luma);
+        ae.exposure_min_us = numberOr(auto_exposure, "exposure_min_us", ae.exposure_min_us);
+        ae.exposure_max_us = numberOr(auto_exposure, "exposure_max_us", ae.exposure_max_us);
+        ae.gain_min_db = numberOr(auto_exposure, "gain_min_db", ae.gain_min_db);
+        ae.gain_max_db = numberOr(auto_exposure, "gain_max_db", ae.gain_max_db);
+        ae.update_interval_ms =
+            intOr(auto_exposure, "update_interval_ms", ae.update_interval_ms);
+        ae.kp = numberOr(auto_exposure, "kp", ae.kp);
+        ae.ki = numberOr(auto_exposure, "ki", ae.ki);
+        ae.saturation_limit =
+            numberOr(auto_exposure, "saturation_limit", ae.saturation_limit);
+        ae.max_step_ev = numberOr(auto_exposure, "max_step_ev", ae.max_step_ev);
+        ae.sleep_band = numberOr(auto_exposure, "sleep_band", ae.sleep_band);
+        ae.wake_band = numberOr(auto_exposure, "wake_band", ae.wake_band);
+        ae.sleep_updates = intOr(auto_exposure, "sleep_updates", ae.sleep_updates);
+        ae.downsample = intOr(auto_exposure, "downsample", ae.downsample);
+        ae.csv_path = stringOr(auto_exposure, "csv_path", ae.csv_path);
+
+        // auto_exposure.motion_aware{}: same motion scalar/threshold as
+        // stitch.adaptive_feather, used to cut exposure while the rack moves.
+        const cv::FileNode motion = auto_exposure["motion_aware"];
+        bool& motion_threshold_given = ae_motion_threshold_given;
+        if (!motion.isNone()) {
+            ae.motion_aware = boolOr(motion, "enabled", ae.motion_aware);
+            ae.motion_exposure_max_us =
+                numberOr(motion, "exposure_max_us_motion", ae.motion_exposure_max_us);
+            ae.motion_recover_frames =
+                intOr(motion, "recover_frames", ae.motion_recover_frames);
+            const cv::FileNode threshold = motion["motion_threshold"];
+            if (threshold.isReal() || threshold.isInt()) {
+                ae.motion_threshold = static_cast<double>(threshold);
+                motion_threshold_given = true;
+            }
+        }
+        // auto_exposure.rerun_on_sustained_saturation{}: opt-in re-lock for a
+        // sustained over-exposure (e.g. all lights switched on). Default off =
+        // lock for the whole run.
+        cv::FileNode rerun = auto_exposure["rerun_on_sustained_saturation"];
+        if (rerun.isNone()) {
+            rerun = auto_exposure["rerun_on_saturation"];
+        }
+        if (!rerun.isNone()) {
+            ae.rerun_enabled = boolOr(rerun, "enabled", ae.rerun_enabled);
+            ae.rerun_frac = numberOr(rerun, "frac", ae.rerun_frac);
+            ae.rerun_seconds = numberOr(rerun, "seconds", ae.rerun_seconds);
+            ae.rerun_max = intOr(rerun, "max_reruns", ae.rerun_max);
+        }
+        ae.per_camera_offset_db.clear();
+        const cv::FileNode offsets = auto_exposure["per_camera_offset_db"];
+        if (offsets.isSeq()) {
+            for (const cv::FileNode& item : offsets) {
+                ae.per_camera_offset_db.push_back(item.isReal() || item.isInt()
+                                                      ? static_cast<double>(item)
+                                                      : 0.0);
+            }
+        }
+    }
+
     const cv::FileNode stitch = root["stitch"];
     if (!stitch.isNone()) {
         config.out_width = intOr(stitch, "out_width", config.out_width);
         config.out_height = intOr(stitch, "out_height", config.out_height);
         config.stitch_backend =
             lower(stringOr(stitch, "backend", config.stitch_backend));
+        config.allow_invalid_weight_map =
+            boolOr(stitch, "allow_invalid_weight_map", config.allow_invalid_weight_map);
+
+        // stitch.adaptive_feather{}: rest (weight.bin) vs motion
+        // (weight_motion.bin) seam-feather switching driven by frame motion.
+        const cv::FileNode adaptive = stitch["adaptive_feather"];
+        if (!adaptive.isNone()) {
+            AdaptiveFeatherConfig& af = config.adaptive_feather;
+            af.enabled = boolOr(adaptive, "enabled", af.enabled);
+            af.motion_threshold_rel = numberOr(
+                adaptive, "motion_threshold_rel", af.motion_threshold_rel);
+            af.noise_floor_k = numberOr(adaptive, "noise_floor_k", af.noise_floor_k);
+            af.hysteresis_frames =
+                intOr(adaptive, "hysteresis_frames", af.hysteresis_frames);
+            af.alt_weight_file =
+                stringOr(adaptive, "alt_weight_file", af.alt_weight_file);
+            // Compatibility: a positive legacy absolute threshold selects the
+            // old path; absent/0 keeps the brightness-normalized path.
+            af.motion_threshold =
+                numberOr(adaptive, "motion_threshold", af.motion_threshold);
+        }
+        // AE's absolute motion gate and the legacy feather threshold mean the
+        // same thing, so mirror only the legacy value; the normalized path has
+        // no absolute counterpart and must not silently rewrite AE's default.
+        if (config.auto_exposure.motion_aware && !ae_motion_threshold_given &&
+            config.adaptive_feather.motion_threshold > 0.0) {
+            config.auto_exposure.motion_threshold = config.adaptive_feather.motion_threshold;
+        }
+    }
+
+    const cv::FileNode sync = root["sync"];
+    if (sync.isNone()) {
+        config.sync_max_skew_configured = false;
+    } else {
+        config.sync_max_skew_configured = !sync["max_skew_ms"].isNone();
+        config.sync_max_skew_ms = numberOr(sync, "max_skew_ms", config.sync_max_skew_ms);
+        config.sync_max_age_ms = numberOr(sync, "max_age_ms", config.sync_max_age_ms);
     }
 
     const cv::FileNode replay = root["replay"];
@@ -185,6 +293,12 @@ LiveConfig loadLiveConfig(const std::string& path) {
             intOr(display, "jpeg_quality", config.display.jpeg_quality);
         config.display.port = intOr(display, "port", config.display.port);
         config.display.bitrate_bps = intOr(display, "bitrate_bps", config.display.bitrate_bps);
+        config.display.camera_stream_fps =
+            intOr(display, "camera_stream_fps", config.display.camera_stream_fps);
+        config.display.camera_stream_max_width = intOr(
+            display, "camera_stream_max_width", config.display.camera_stream_max_width);
+        config.display.camera_stream_quality = intOr(
+            display, "camera_stream_quality", config.display.camera_stream_quality);
         config.display.verbose = boolOr(display, "verbose", config.display.verbose);
     }
 
@@ -207,6 +321,35 @@ LiveConfig loadLiveConfig(const std::string& path) {
         config.replay.fps = config.camera.fps > 0.0 ? config.camera.fps : 20.0;
     }
 
+    {
+        const AutoExposureConfig& ae = config.auto_exposure;
+        require(ae.mode == "oneshot" || ae.mode == "continuous" ||
+                    ae.mode == "master_slave",
+                "auto_exposure.mode must be oneshot|continuous|master_slave, got '" +
+                    ae.mode + "'");
+        require(ae.rerun_frac >= 0.0 && ae.rerun_frac <= 1.0,
+                "auto_exposure.rerun_on_sustained_saturation.frac must be in [0,1]");
+        require(ae.rerun_seconds > 0.0 && ae.rerun_max >= 0,
+                "auto_exposure.rerun_on_sustained_saturation.seconds must be > 0 "
+                "and max_reruns >= 0");
+        require(ae.target_luma >= 1.0 && ae.target_luma <= 254.0,
+                "auto_exposure.target_luma must be in [1,254]");
+        require(ae.exposure_min_us > 0.0 && ae.exposure_max_us > ae.exposure_min_us,
+                "auto_exposure.exposure_min_us/max_us must be positive and increasing");
+        require(ae.gain_max_db >= ae.gain_min_db,
+                "auto_exposure.gain_min_db/max_db must be increasing");
+        require(ae.update_interval_ms >= 100,
+                "auto_exposure.update_interval_ms must be >= 100");
+        require(ae.kp >= 0.0 && ae.ki >= 0.0, "auto_exposure.kp/ki must be >= 0");
+        require(ae.downsample >= 1, "auto_exposure.downsample must be >= 1");
+        require(ae.master_index >= 0, "auto_exposure.master_index must be >= 0");
+        require(ae.motion_recover_frames >= 1,
+                "auto_exposure.motion_aware.recover_frames must be >= 1");
+        require(ae.motion_threshold >= 0.0,
+                "auto_exposure.motion_aware.motion_threshold must be >= 0");
+        require(ae.motion_exposure_max_us <= ae.exposure_max_us,
+                "auto_exposure.motion_aware.exposure_max_us_motion must be <= exposure_max_us");
+    }
     require(config.camera_count > 0 && config.camera_count <= 8,
             "camera_count must be 1..8");
     require(config.camera.width > 0 && config.camera.height > 0,
@@ -221,6 +364,24 @@ LiveConfig loadLiveConfig(const std::string& path) {
     require(config.stitch_backend == "cpu" || config.stitch_backend == "gpu" ||
                 config.stitch_backend == "none",
             "stitch backend must be cpu|gpu|none, got '" + config.stitch_backend + "'");
+    if (config.adaptive_feather.enabled) {
+        const AdaptiveFeatherConfig& af = config.adaptive_feather;
+        require(config.stitch_backend != "none",
+                "stitch.adaptive_feather requires a stitching backend (cpu|gpu)");
+        require(std::isfinite(af.motion_threshold) && af.motion_threshold >= 0.0,
+                "stitch.adaptive_feather.motion_threshold must be >= 0");
+        require(std::isfinite(af.motion_threshold_rel) && af.motion_threshold_rel >= 0.0,
+                "stitch.adaptive_feather.motion_threshold_rel must be >= 0");
+        require(std::isfinite(af.noise_floor_k) && af.noise_floor_k >= 0.0,
+                "stitch.adaptive_feather.noise_floor_k must be >= 0");
+        require(af.motion_threshold > 0.0 || af.motion_threshold_rel > 0.0,
+                "stitch.adaptive_feather needs motion_threshold (legacy) or "
+                "motion_threshold_rel > 0");
+        require(af.hysteresis_frames >= 1,
+                "stitch.adaptive_feather.hysteresis_frames must be >= 1");
+        require(!af.alt_weight_file.empty(),
+                "stitch.adaptive_feather.alt_weight_file must not be empty");
+    }
     require(config.stitch_backend != "none" || config.display.backend == "none",
             "stitch backend none only supports display backend none, got '" +
                 config.display.backend + "'");

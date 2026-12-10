@@ -43,6 +43,8 @@
 
 #include "hikquad/calib_io.hpp"
 #include "hikquad/lut.hpp"
+#include "hikquad/live/gain.hpp"
+#include "hikquad/live/stitch_validate.hpp"
 
 namespace hikquad::live {
 namespace {
@@ -60,8 +62,14 @@ struct Segment {
 struct CameraLut {
     int camera = 0;
     cv::Mat map2;    // CV_32FC2: absolute (mapx, mapy), clamped into the source
-    cv::Mat weight;  // CV_32F: normalized output-geometry weight
-    // Flattened per-row active ranges (only pixels with weight > 0).
+    // Rest (weight.bin) and motion (weight_motion.bin) sets. `weight` is the
+    // active set and is swapped as a header on adaptive-feather switches, so no
+    // weight data is touched per frame.
+    cv::Mat weight_rest;    // CV_32F: normalized output-geometry rest weight
+    cv::Mat weight_motion;  // CV_32F: normalized motion weight (empty = disabled)
+    cv::Mat weight;         // alias of weight_rest / weight_motion
+    // Flattened per-row active ranges (pixels active in *either* set, so the
+    // row bookkeeping stays valid across switches).
     std::vector<int> row_begin;  // out_height + 1 entries
     std::vector<Segment> segs;
     // Bayer demosaic source crop (even-aligned, padded for the demosaic taps).
@@ -97,6 +105,16 @@ cv::Mat weightFromLut(const hikquad::Lut& lut) {
     cv::Mat weight;
     mask.convertTo(weight, CV_32F, 1.0 / 255.0);
     return weight;
+}
+
+/// weight_motion.bin lives next to weight.bin (lut_dir when set); an absolute
+/// alt_weight_file is shared by all cameras.
+std::string altWeightPath(const StitchConfig& config, int camera) {
+    const fs::path alt(config.adaptive_feather.alt_weight_file);
+    if (alt.is_absolute()) {
+        return alt.string();
+    }
+    return (fs::path(lutRoot(config)) / ("camera_" + std::to_string(camera)) / alt).string();
 }
 
 int bayerCode(PixelFormat format) {
@@ -278,11 +296,14 @@ private:
 class PrepareBody : public cv::ParallelLoopBody {
 public:
     PrepareBody(const Frame* const* ordered, const int* demosaic_code, CameraLut* cams,
-                cv::Mat* converted, CamView* views, cv::Size source_size)
+                cv::Mat* converted, const cv::Mat* gain_lut, cv::Mat* gain_scratch,
+                CamView* views, cv::Size source_size)
         : ordered_(ordered),
           demosaic_code_(demosaic_code),
           cams_(cams),
           converted_(converted),
+          gain_lut_(gain_lut),
+          gain_scratch_(gain_scratch),
           views_(views),
           source_size_(source_size) {}
 
@@ -292,12 +313,14 @@ public:
             CameraLut& entry = cams_[camera];
             CamView view;
             const int code = demosaic_code_[camera];
+            const cv::Mat* image = nullptr;
+            view.ox = 0;
+            view.oy = 0;
             if (code >= 0) {
                 // Demosaic only the source-space bbox the LUT samples.
                 const cv::Mat roi = frame->raw(entry.crop);
                 cv::cvtColor(roi, entry.demosaic, code);
-                view.data = entry.demosaic.data;
-                view.step = static_cast<int>(entry.demosaic.step);
+                image = &entry.demosaic;
                 view.ox = entry.crop.x;
                 view.oy = entry.crop.y;
             } else if (frame->format == PixelFormat::RGB8) {
@@ -306,11 +329,34 @@ public:
                     buffer.create(source_size_, CV_8UC3);
                 }
                 cv::cvtColor(frame->raw, buffer, cv::COLOR_RGB2BGR);
-                view.data = buffer.data;
-                view.step = static_cast<int>(buffer.step);
+                image = &buffer;
+            } else if (gain_lut_ != nullptr && !gain_lut_[camera].empty()) {
+                // Plain BGR8 input is a read-only view of the caller's frame, but
+                // the gain table has to be applied to the samples the blend reads:
+                // copy into our own buffer so the source is never written.
+                cv::Mat& buffer = converted_[camera];
+                if (buffer.size() != source_size_ || buffer.type() != CV_8UC3) {
+                    buffer.create(source_size_, CV_8UC3);
+                }
+                frame->raw.copyTo(buffer);
+                image = &buffer;
             } else {
-                view.data = frame->raw.data;
-                view.step = static_cast<int>(frame->raw.step);
+                image = &frame->raw;
+            }
+
+            // Linear-light per-camera gain (gain.json), applied to the 8-bit
+            // demosaic/convert output exactly once, before any remap/blend.
+            if (gain_lut_ != nullptr && !gain_lut_[camera].empty()) {
+                cv::Mat& gained = gain_scratch_[camera];
+                if (gained.size() != image->size() || gained.type() != CV_8UC3) {
+                    gained.create(image->size(), CV_8UC3);
+                }
+                cv::LUT(*image, gain_lut_[camera], gained);
+                view.data = gained.data;
+                view.step = static_cast<int>(gained.step);
+            } else {
+                view.data = image->data;
+                view.step = static_cast<int>(image->step);
             }
             views_[camera] = view;
         }
@@ -321,6 +367,8 @@ private:
     const int* demosaic_code_;
     CameraLut* cams_;
     cv::Mat* converted_;
+    const cv::Mat* gain_lut_;  // 1x256 CV_8UC3 per camera, empty = identity
+    cv::Mat* gain_scratch_;
     CamView* views_;
     cv::Size source_size_;
 };
@@ -334,6 +382,13 @@ struct CpuStitchEngine::Impl {
     std::vector<int> interval_begin;  // out_height + 1 entries
     StitchTimings timings;
     bool configured = false;
+    // Additive: per-camera linear-light gain from the offline optimizer. Empty
+    // unless a gain.json exists, so the no-gain path keeps its exact behaviour.
+    GainTables gain;
+    std::vector<cv::Mat> gain_lut;      // 1x256 CV_8UC3 per camera (empty = identity)
+    std::vector<cv::Mat> gain_scratch;  // BGR destination when a table applies
+    std::unique_ptr<MotionFeatherGate> gate;  // adaptive feather state machine
+    bool adaptive_active = false;
 };
 
 CpuStitchEngine::CpuStitchEngine() : impl_(std::make_unique<Impl>()) {}
@@ -402,7 +457,28 @@ bool CpuStitchEngine::configure(const StitchConfig& config, std::string* error) 
 
     // Load LUT + weight for every camera first: the weights have to be
     // normalized across cameras before the active ranges are built.
+    //
+    // Adaptive feather (optional): a second, wider weight set is loaded from
+    // weight_motion.bin next to weight.bin. A missing file is not an error: the
+    // engine warns and keeps the single rest set (exactly the old behaviour).
+    bool adaptive_enabled = config.adaptive_feather.enabled;
+    if (adaptive_enabled) {
+        for (int camera = 0; camera < config.camera_count; ++camera) {
+            const std::string alt_path = altWeightPath(config, camera);
+            if (!fs::exists(alt_path)) {
+                std::fprintf(stderr,
+                             "WARN CpuStitchEngine: stitch.adaptive_feather: %s is missing; "
+                             "falling back to the single rest weight set\n",
+                             alt_path.c_str());
+                adaptive_enabled = false;
+                break;
+            }
+        }
+    }
     std::vector<cv::Mat> weights(static_cast<std::size_t>(config.camera_count));
+    std::vector<cv::Mat> motion_weights(
+        adaptive_enabled ? static_cast<std::size_t>(config.camera_count) : 0);
+    InvalidWeightMapReport invalid_weights;
     const std::string root = lutRoot(config);
     for (int camera = 0; camera < config.camera_count; ++camera) {
         CameraLut& entry = impl_->cams[static_cast<std::size_t>(camera)];
@@ -475,6 +551,41 @@ bool CpuStitchEngine::configure(const StitchConfig& config, std::string* error) 
             return false;
         }
 
+        // Hardening (stitch_validate.hpp): the seam optimizer may leave a
+        // positive weight exactly where the map is invalid (-1). Detect it on the
+        // *raw* maps, before they are clamped into the source.
+        scanInvalidWeightMap(camera, lut.mapx, lut.mapy,
+                             &weights[static_cast<std::size_t>(camera)],
+                             config.allow_invalid_weight_map, &invalid_weights);
+
+        if (adaptive_enabled) {
+            const std::string alt_path = altWeightPath(config, camera);
+            cv::Mat alt;
+            try {
+                alt = hikquad::readWeightBin(alt_path, camera);
+            } catch (const std::exception& e) {
+                setError(error, "CpuStitchEngine: cannot read " + alt_path + ": " + e.what());
+                return false;
+            }
+            if (alt.size() != out_size) {
+                setError(error, "CpuStitchEngine: motion weight geometry mismatch for camera " +
+                                    std::to_string(camera));
+                return false;
+            }
+            if (alt.type() != CV_32F) {
+                alt.convertTo(alt, CV_32F);
+            }
+            if (!cv::checkRange(alt, true, nullptr, -1e-6,
+                                std::numeric_limits<double>::infinity())) {
+                setError(error, "CpuStitchEngine: camera " + std::to_string(camera) +
+                                    " motion weight contains negative or non-finite values");
+                return false;
+            }
+            scanInvalidWeightMap(camera, lut.mapx, lut.mapy, &alt,
+                                 config.allow_invalid_weight_map, &invalid_weights);
+            motion_weights[static_cast<std::size_t>(camera)] = alt;
+        }
+
         // Pack mapx/mapy into one interleaved plane and clamp into the source so
         // the blend never has to bounds-check a tap.
         std::vector<cv::Mat> planes(2);
@@ -491,11 +602,56 @@ bool CpuStitchEngine::configure(const StitchConfig& config, std::string* error) 
         }
     }
 
-    // Cross-camera partition of unity: validate, normalize + warn if needed.
+    // Per-camera linear-light gain from the offline optimizer (gain.json).
+    // No file -> identity -> no table, no copy and no extra allocation.
     {
+        std::string gain_error;
+        if (!loadGainTables(root, config.camera_count, &impl_->gain, &gain_error)) {
+            setError(error, "CpuStitchEngine: " + gain_error);
+            return false;
+        }
+        if (impl_->gain.any) {
+            impl_->gain_lut.assign(static_cast<std::size_t>(config.camera_count), cv::Mat());
+            impl_->gain_scratch.assign(static_cast<std::size_t>(config.camera_count), cv::Mat());
+            for (int camera = 0; camera < config.camera_count; ++camera) {
+                const CameraGain& gain = impl_->gain.cameras[camera];
+                if (!gain.configured || gain.identity) {
+                    continue;
+                }
+                cv::Mat table(1, 256, CV_8UC3);
+                for (int value = 0; value < 256; ++value) {
+                    cv::Vec3b& pixel = table.at<cv::Vec3b>(0, value);
+                    pixel[0] = gain.table[0][value];  // B
+                    pixel[1] = gain.table[1][value];  // G
+                    pixel[2] = gain.table[2][value];  // R
+                }
+                impl_->gain_lut[static_cast<std::size_t>(camera)] = table;
+            }
+        }
+    }
+
+    // Hardening verdict: refusing to start is the safe default, because a
+    // clamped -1 sample silently pulls the sensor border colour into a seam.
+    if (invalid_weights.total != 0) {
+        if (!config.allow_invalid_weight_map) {
+            setError(error, "CpuStitchEngine: " + describeInvalidWeightMap(invalid_weights) +
+                                ". Refusing to stitch: an out-of-range sample would be clamped to "
+                                "the sensor border and corrupt the seam. Set "
+                                "stitch.allow_invalid_weight_map=true to zero those weights and "
+                                "renormalize instead.");
+            return false;
+        }
+        std::fprintf(stderr,
+                     "WARN CpuStitchEngine: allow_invalid_weight_map: zeroed weights for %s\n",
+                     describeInvalidWeightMap(invalid_weights).c_str());
+    }
+
+    // Cross-camera partition of unity: validate, normalize + warn if needed.
+    // Each set is normalized independently so switching never rescales weights.
+    const auto normalize_set = [&](std::vector<cv::Mat>& set, const char* label) {
         cv::Mat sum = cv::Mat::zeros(out_size, CV_32F);
         for (int camera = 0; camera < config.camera_count; ++camera) {
-            cv::add(sum, weights[static_cast<std::size_t>(camera)], sum);
+            cv::add(sum, set[static_cast<std::size_t>(camera)], sum);
         }
         std::size_t bad = 0;
         std::size_t uncovered = 0;
@@ -516,11 +672,11 @@ bool CpuStitchEngine::configure(const StitchConfig& config, std::string* error) 
         }
         if (bad != 0) {
             std::fprintf(stderr,
-                         "WARN CpuStitchEngine: weights are not normalized (%zu pixels with "
+                         "WARN CpuStitchEngine: %s weights are not normalized (%zu pixels with "
                          "|sum-1|>1e-4, worst %.6f); normalizing per pixel\n",
-                         bad, worst);
+                         label, bad, worst);
             for (int camera = 0; camera < config.camera_count; ++camera) {
-                cv::Mat& weight = weights[static_cast<std::size_t>(camera)];
+                cv::Mat& weight = set[static_cast<std::size_t>(camera)];
                 for (int y = 0; y < out_size.height; ++y) {
                     const float* s = sum.ptr<float>(y);
                     float* w = weight.ptr<float>(y);
@@ -532,32 +688,47 @@ bool CpuStitchEngine::configure(const StitchConfig& config, std::string* error) 
         }
         if (uncovered != 0) {
             std::fprintf(stderr,
-                         "WARN CpuStitchEngine: %zu output pixels are not covered by any camera "
+                         "WARN CpuStitchEngine: %s weights leave %zu output pixels uncovered "
                          "(rendered black)\n",
-                         uncovered);
+                         label, uncovered);
         }
+    };
+    normalize_set(weights, "rest");
+    if (adaptive_enabled) {
+        normalize_set(motion_weights, "motion");
     }
 
     // Build the active ranges and the demosaic crop from the final weights.
+    // Support is the union of both sets so row/interval bookkeeping stays valid
+    // across a switch; the inactive set contributes zero at union-only pixels.
     for (int camera = 0; camera < config.camera_count; ++camera) {
         CameraLut& entry = impl_->cams[static_cast<std::size_t>(camera)];
-        entry.weight = weights[static_cast<std::size_t>(camera)];
+        entry.weight_rest = weights[static_cast<std::size_t>(camera)];
+        entry.weight = entry.weight_rest;
+        if (adaptive_enabled) {
+            entry.weight_motion = motion_weights[static_cast<std::size_t>(camera)];
+        }
         entry.row_begin.assign(static_cast<std::size_t>(out_size.height) + 1, 0);
         entry.segs.clear();
 
         cv::Mat valid(out_size, CV_8U, cv::Scalar(0));
         int total_segs = 0;
         for (int y = 0; y < out_size.height; ++y) {
-            const float* w = entry.weight.ptr<float>(y);
+            const float* wr = entry.weight_rest.ptr<float>(y);
+            const float* wm =
+                entry.weight_motion.empty() ? nullptr : entry.weight_motion.ptr<float>(y);
+            const auto active = [wr, wm](int x) {
+                return wr[x] > 0.0F || (wm != nullptr && wm[x] > 0.0F);
+            };
             uchar* v = valid.ptr<uchar>(y);
             int x = 0;
             while (x < out_size.width) {
-                if (w[x] <= 0.0F) {
+                if (!active(x)) {
                     ++x;
                     continue;
                 }
                 const int x0 = x;
-                while (x < out_size.width && w[x] > 0.0F) {
+                while (x < out_size.width && active(x)) {
                     v[x] = 255;
                     ++x;
                 }
@@ -654,6 +825,11 @@ bool CpuStitchEngine::configure(const StitchConfig& config, std::string* error) 
     impl_->config = config;
     impl_->config.source_width = source_width;
     impl_->config.source_height = source_height;
+    impl_->adaptive_active = adaptive_enabled;
+    impl_->gate.reset();
+    if (adaptive_enabled) {
+        impl_->gate = std::make_unique<MotionFeatherGate>(config.adaptive_feather);
+    }
     impl_->timings = StitchTimings{};
     impl_->configured = true;
     return true;
@@ -739,10 +915,38 @@ bool CpuStitchEngine::stitch(const SyncedSet& set, cv::Mat& out_bgr, std::string
         }
     }
 
+    // Adaptive feather: update the motion gate before the weights are read and
+    // swap the per-camera weight headers on a hysteresis-confirmed transition.
+    // The weight pixels themselves are never touched here.
+    double motion_ms = 0.0;
+    if (impl_->gate) {
+        const auto motion_begin = Clock::now();
+        MotionSample sample;
+        if (impl_->gate->update(set, &sample)) {
+            if (sample.valid && sample.switched) {
+                const bool motion = sample.motion_active;
+                for (int camera = 0; camera < count; ++camera) {
+                    CameraLut& entry = impl_->cams[static_cast<std::size_t>(camera)];
+                    entry.weight = motion ? entry.weight_motion : entry.weight_rest;
+                }
+                std::fprintf(stderr,
+                             "INFO CpuStitchEngine: adaptive_feather -> %s (motion=%.5f, "
+                             "threshold=%.5f, baseline=%.5f, hysteresis=%d)\n",
+                             motion ? "motion" : "rest", sample.mean,
+                             sample.threshold, sample.baseline,
+                             impl_->config.adaptive_feather.hysteresis_frames);
+            }
+        }
+        motion_ms = std::chrono::duration<double, std::milli>(Clock::now() - motion_begin).count();
+    }
+
     const auto demosaic_begin = Clock::now();
     std::array<CamView, kMaxCameras> views{};
     PrepareBody prepare(ordered.data(), demosaic_code.data(), impl_->cams.data(),
-                        impl_->converted.data(), views.data(), source_size);
+                        impl_->converted.data(),
+                        impl_->gain_lut.empty() ? nullptr : impl_->gain_lut.data(),
+                        impl_->gain_scratch.empty() ? nullptr : impl_->gain_scratch.data(),
+                        views.data(), source_size);
     cv::parallel_for_(cv::Range(0, count), prepare);
     const auto blend_begin = Clock::now();
 
@@ -756,6 +960,7 @@ bool CpuStitchEngine::stitch(const SyncedSet& set, cv::Mat& out_bgr, std::string
         std::chrono::duration<double, std::milli>(blend_begin - demosaic_begin).count();
     impl_->timings.blend_ms =
         std::chrono::duration<double, std::milli>(end - blend_begin).count();
+    impl_->timings.motion_ms = motion_ms;
     impl_->timings.total_ms =
         std::chrono::duration<double, std::milli>(end - frame_begin).count();
     return true;

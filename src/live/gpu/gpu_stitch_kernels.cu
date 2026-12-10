@@ -43,6 +43,18 @@ __device__ __forceinline__ unsigned char roundClamp(float v) {
     return static_cast<unsigned char>(min(max(i, 0), 255));
 }
 
+// Linear-light per-channel gain (gain.json) as a 768-byte BGR table:
+// table[0..255] = B, [256..511] = G, [512..767] = R. `table == nullptr` means
+// identity and costs one branch per pixel; the 768 bytes stay resident in L1,
+// so the three lookups are cheap and heavily shared inside a warp.
+__device__ __forceinline__ uchar4 applyGain(uchar4 p, const std::uint8_t* __restrict__ table) {
+    if (table == nullptr) {
+        return p;
+    }
+    return make_uchar4(__ldg(table + p.x), __ldg(table + 256 + p.y), __ldg(table + 512 + p.z),
+                       p.w);
+}
+
 // Site colour of the pixel (lx,ly) of a 2x2 quad. The engine aligns every ROI
 // origin to an even source coordinate, so the site of a quad pixel only depends
 // on (lx&1, ly&1) and the pattern: all branches below fold at compile time.
@@ -106,7 +118,8 @@ __device__ __forceinline__ uchar4 demosaicQuadPixel(const int* v) {
 template <int PATTERN>
 __global__ void __launch_bounds__(256) demosaicKernel(
     const std::uint8_t* __restrict__ src, int src_w, int src_h, std::size_t src_pitch,
-    uchar4* __restrict__ dst, std::size_t dst_pitch, int x0, int y0, int roi_w, int roi_h) {
+    uchar4* __restrict__ dst, std::size_t dst_pitch, int x0, int y0, int roi_w, int roi_h,
+    const std::uint8_t* __restrict__ gain) {
     // One thread per 2x2 output quad. The four sites of a quad are always R, G,
     // G and B, so the demosaic is straight line integer code and each 4x4
     // neighbourhood is loaded once.
@@ -142,19 +155,19 @@ __global__ void __launch_bounds__(256) demosaicKernel(
     if (y < y_end) {
         uchar4* row = reinterpret_cast<uchar4*>(row0);
         if (x < x_end) {
-            row[x] = demosaicQuadPixel<PATTERN, 0, 0>(v);
+            row[x] = applyGain(demosaicQuadPixel<PATTERN, 0, 0>(v), gain);
         }
         if (x + 1 < x_end) {
-            row[x + 1] = demosaicQuadPixel<PATTERN, 1, 0>(v);
+            row[x + 1] = applyGain(demosaicQuadPixel<PATTERN, 1, 0>(v), gain);
         }
     }
     if (y + 1 < y_end) {
         uchar4* row = reinterpret_cast<uchar4*>(row0 + dst_pitch);
         if (x < x_end) {
-            row[x] = demosaicQuadPixel<PATTERN, 0, 1>(v);
+            row[x] = applyGain(demosaicQuadPixel<PATTERN, 0, 1>(v), gain);
         }
         if (x + 1 < x_end) {
-            row[x + 1] = demosaicQuadPixel<PATTERN, 1, 1>(v);
+            row[x + 1] = applyGain(demosaicQuadPixel<PATTERN, 1, 1>(v), gain);
         }
     }
 }
@@ -164,7 +177,8 @@ __global__ void __launch_bounds__(256) demosaicKernel(
 // source column the band starts at, so a full-width band is a plain copy.
 __global__ void __launch_bounds__(256) bgrToBgrxKernel(
     const std::uint8_t* __restrict__ src, std::size_t src_pitch, uchar4* __restrict__ dst,
-    std::size_t dst_pitch, int x0, int y0, int roi_w, int roi_h, int src_x0) {
+    std::size_t dst_pitch, int x0, int y0, int roi_w, int roi_h, int src_x0,
+    const std::uint8_t* __restrict__ gain) {
     const int lx = blockIdx.x * blockDim.x + threadIdx.x;
     const int ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= roi_w || ly >= roi_h) {
@@ -177,7 +191,7 @@ __global__ void __launch_bounds__(256) bgrToBgrxKernel(
     const std::uint8_t r = __ldg(sp + 2);
     uchar4* row = reinterpret_cast<uchar4*>(reinterpret_cast<std::uint8_t*>(dst) +
                                             static_cast<std::size_t>(y0 + ly) * dst_pitch);
-    row[x0 + lx] = make_uchar4(b, g, r, 255);
+    row[x0 + lx] = applyGain(make_uchar4(b, g, r, 255), gain);
 }
 
 // Bilinear BGRx sample at an absolute pixel-centre coordinate, for the __ldg
@@ -297,7 +311,8 @@ void destroyTexture(cudaTextureObject_t texture) noexcept {
 
 cudaError_t launchDemosaic(const std::uint8_t* src, int src_w, int src_h, std::size_t src_pitch,
                            uchar4* dst, std::size_t dst_pitch, int x0, int y0, int roi_w,
-                           int roi_h, int bayer_pattern, cudaStream_t stream) noexcept {
+                           int roi_h, int bayer_pattern, const std::uint8_t* gain_lut,
+                           cudaStream_t stream) noexcept {
     if (roi_w <= 0 || roi_h <= 0) {
         return cudaSuccess;
     }
@@ -310,19 +325,23 @@ cudaError_t launchDemosaic(const std::uint8_t* src, int src_w, int src_h, std::s
     switch (bayer_pattern) {
         case kRggb:
             demosaicKernel<kRggb><<<grid, block, 0, stream>>>(src, src_w, src_h, src_pitch, dst,
-                                                              dst_pitch, x0, y0, roi_w, roi_h);
+                                                              dst_pitch, x0, y0, roi_w, roi_h,
+                                                              gain_lut);
             break;
         case kGrbg:
             demosaicKernel<kGrbg><<<grid, block, 0, stream>>>(src, src_w, src_h, src_pitch, dst,
-                                                              dst_pitch, x0, y0, roi_w, roi_h);
+                                                              dst_pitch, x0, y0, roi_w, roi_h,
+                                                              gain_lut);
             break;
         case kGbrg:
             demosaicKernel<kGbrg><<<grid, block, 0, stream>>>(src, src_w, src_h, src_pitch, dst,
-                                                              dst_pitch, x0, y0, roi_w, roi_h);
+                                                              dst_pitch, x0, y0, roi_w, roi_h,
+                                                              gain_lut);
             break;
         default:
             demosaicKernel<kBggr><<<grid, block, 0, stream>>>(src, src_w, src_h, src_pitch, dst,
-                                                              dst_pitch, x0, y0, roi_w, roi_h);
+                                                              dst_pitch, x0, y0, roi_w, roi_h,
+                                                              gain_lut);
             break;
     }
     return cudaGetLastError();
@@ -330,14 +349,15 @@ cudaError_t launchDemosaic(const std::uint8_t* src, int src_w, int src_h, std::s
 
 cudaError_t launchBgrToBgrx(const std::uint8_t* src, std::size_t src_pitch, uchar4* dst,
                             std::size_t dst_pitch, int x0, int y0, int roi_w, int roi_h,
-                            int src_x0, cudaStream_t stream) noexcept {
+                            int src_x0, const std::uint8_t* gain_lut,
+                            cudaStream_t stream) noexcept {
     if (roi_w <= 0 || roi_h <= 0) {
         return cudaSuccess;
     }
     const dim3 block(32, 8);
     const dim3 grid((roi_w + block.x - 1) / block.x, (roi_h + block.y - 1) / block.y);
     bgrToBgrxKernel<<<grid, block, 0, stream>>>(src, src_pitch, dst, dst_pitch, x0, y0, roi_w,
-                                                roi_h, src_x0);
+                                                roi_h, src_x0, gain_lut);
     return cudaGetLastError();
 }
 

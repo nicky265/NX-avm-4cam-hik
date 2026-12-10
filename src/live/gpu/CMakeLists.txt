@@ -27,4 +27,9 @@ target_link_libraries(hikquad_gpu
     ${OpenCV_LIBS}
     hikquad_core
     CUDA::cudart
+  PRIVATE
+    # The engine now calls loadGainTables()/scanInvalidWeightMap() from
+    # hikquad_live (see src/live/gain.cpp, src/live/stitch_validate.cpp), so the
+    # static archive has to come after hikquad_gpu on every link line.
+    hikquad_live
 )

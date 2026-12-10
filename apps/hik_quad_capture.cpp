@@ -5,6 +5,7 @@
 #include <iostream>
 #include <memory>
 #include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 #include <opencv2/videoio.hpp>
 #include <sstream>
 #include <stdexcept>
@@ -19,6 +20,38 @@
 namespace fs = std::filesystem;
 
 namespace {
+
+
+/// Four-way brightness spread for one set: gray mean per camera, absolute
+/// spread and the ratio in dB. Used to prove the global AE did not widen the
+/// four-camera brightness difference (the seam step stays put).
+void printBrightness(const hikquad::FrameSet& set) {
+    std::vector<double> means;
+    std::vector<int> indices;
+    for (const auto& frame : set.frames) {
+        if (frame.bgr.empty()) {
+            continue;
+        }
+        cv::Mat gray;
+        cv::cvtColor(frame.bgr, gray, cv::COLOR_BGR2GRAY);
+        means.push_back(cv::mean(gray)[0]);
+        indices.push_back(frame.camera_index);
+    }
+    if (means.size() < 2) {
+        return;
+    }
+    const double min_mean = *std::min_element(means.begin(), means.end());
+    const double max_mean = *std::max_element(means.begin(), means.end());
+    std::cout << "brightness:";
+    for (size_t i = 0; i < means.size(); ++i) {
+        std::cout << " cam" << indices[i] << "=" << std::fixed << std::setprecision(2)
+                  << means[i];
+    }
+    std::cout << " spread=" << std::fixed << std::setprecision(2) << (max_mean - min_mean)
+              << " ratio=" << std::setprecision(3) << (max_mean / std::max(1e-9, min_mean))
+              << " dB=" << std::setprecision(2)
+              << 20.0 * std::log10(max_mean / std::max(1e-9, min_mean)) << "\n";
+}
 
 void saveFrameSet(const hikquad::FrameSet& set, const std::string& directory,
                   const std::string& image_format, bool save_raw,
@@ -251,6 +284,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < frames; ++i) {
             const hikquad::FrameSet set = array.captureOnce();
             std::cout << hikquad::formatFrameSetSummary(set) << "\n";
+            printBrightness(set);
 
             if (save && video) {
                 if (writers.empty()) {

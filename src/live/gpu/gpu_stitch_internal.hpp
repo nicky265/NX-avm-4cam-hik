@@ -76,16 +76,21 @@ void destroyTexture(cudaTextureObject_t texture) noexcept;
 
 /// RGGB-style bilinear demosaic of the absolute source ROI [x0,x0+roi_w) x
 /// [y0,y0+roi_h) into a BGRx buffer of the same (absolute) source geometry.
+/// `gain_lut` (optional) points at this camera's 768-byte BGR gain table
+/// (256 entries per channel, built from gain.json); nullptr keeps the samples
+/// untouched and costs one branch per pixel.
 cudaError_t launchDemosaic(const std::uint8_t* src, int src_w, int src_h, std::size_t src_pitch,
                            uchar4* dst, std::size_t dst_pitch, int x0, int y0, int roi_w,
-                           int roi_h, int bayer_pattern, cudaStream_t stream) noexcept;
+                           int roi_h, int bayer_pattern, const std::uint8_t* gain_lut,
+                           cudaStream_t stream) noexcept;
 
 /// Expand a tightly packed (3 bytes/texel) BGR ROI into a BGRx image at the
 /// absolute source offset (x0,y0). Only used for BGR8/RGB8 inputs, whose rows
 /// cannot be uploaded into a 4-byte-texel texture with a single cudaMemcpy2D.
 cudaError_t launchBgrToBgrx(const std::uint8_t* src, std::size_t src_pitch, uchar4* dst,
                             std::size_t dst_pitch, int x0, int y0, int roi_w, int roi_h,
-                            int src_x0, cudaStream_t stream) noexcept;
+                            int src_x0, const std::uint8_t* gain_lut,
+                            cudaStream_t stream) noexcept;
 
 /// One thread per output pixel: gather each camera's sample (texture or __ldg
 /// bilinear), multiply by its weight, accumulate; write BGR8. `inv_weight_sum`

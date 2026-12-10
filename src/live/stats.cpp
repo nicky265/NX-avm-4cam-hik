@@ -1086,6 +1086,12 @@ struct Stats::Impl {
         out << "]";
         out << ",\"alert_count\":" << alert_emit_count;
         out << ",\"healthy\":" << (alerts_copy.empty() ? "true" : "false");
+        // The thresholds actually in force for this run, derived from the
+        // configured capture rate (not the hard-coded 20 fps defaults), so a
+        // 10 fps working point can be checked without reading the env.
+        out << ",\"thresholds\":{\"fps_min\":" << limits.fps_min
+            << ",\"camera_fps_min\":" << limits.camera_fps_min
+            << ",\"skew_p95_max\":" << limits.skew_p95_ms << "}";
         out << ",\"watchdog\":{\"enabled\":"
             << ((config.enabled && limits.watchdog) ? "true" : "false")
             << ",\"tick_s\":" << (limits.tick_ms / 1000.0)

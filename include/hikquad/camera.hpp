@@ -138,6 +138,21 @@ public:
     bool triggerSoftware();
 
     CameraSettings settings() const;
+
+    /// Runtime parameter updates, allowed while grabbing (software AE).
+    ///
+    /// GenICam normally permits ExposureTime/Gain writes during acquisition;
+    /// on this model a rejected write (e.g. MV_E_GC_ACCESS 0x80000106) returns
+    /// false and is logged with its status code instead of throwing, so the
+    /// caller can decide to stop adjusting rather than abort the stream.
+    bool setExposureTime(double exposure_us);
+    bool setGain(double gain_db);
+
+    /// Read back the value the device actually holds (not the requested one).
+    /// Return false when the node is unavailable or the camera is closed.
+    bool readExposureTime(double* exposure_us) const;
+    bool readGain(double* gain_db) const;
+
     const DeviceInfo& deviceInfo() const noexcept {
         return device_;
     }

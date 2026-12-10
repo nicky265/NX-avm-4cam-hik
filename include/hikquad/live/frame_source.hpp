@@ -16,6 +16,7 @@
 
 #include <opencv2/core.hpp>
 
+#include "hikquad/live/auto_exposure.hpp"
 #include "hikquad/live/frame.hpp"
 
 namespace hikquad::live {
@@ -109,7 +110,11 @@ private:
 /// the internals with a per-camera grab thread while preserving this interface.
 class CameraFrameSource final : public FrameSource {
 public:
-    explicit CameraFrameSource(const CameraLiveConfig& camera_config);
+    /// auto_exposure is applied by a dedicated control thread that measures the
+    /// master camera once per update_interval_ms and writes the same exposure
+    /// and gain to every camera. Default {} is disabled (previous behaviour).
+    explicit CameraFrameSource(const CameraLiveConfig& camera_config,
+                               const AutoExposureConfig& auto_exposure = {});
     ~CameraFrameSource() override;
     CameraFrameSource(const CameraFrameSource&) = delete;
     CameraFrameSource& operator=(const CameraFrameSource&) = delete;
