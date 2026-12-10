@@ -60,7 +60,9 @@
   "display": {
     "backend": "mjpeg",
     "out_path": "output/stitch-avm-v2/panorama.png",
-    "jpeg_quality": 82,
+    "jpeg_quality": 80,
+    "jpeg_backend": "nvjpeg",
+    "jpeg_subsampling": "420",
     "port": 8093,
     "bitrate_bps": 6000000
   },

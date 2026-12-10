@@ -14,13 +14,16 @@
 // Usage:
 //   ./build-dir02/tools/bench_stitch [--iters N] [--warmup N] [--bayer]
 //                                    [--frames DIR] [--calibration DIR]
-//                                    [--json PATH]
+//                                    [--json PATH] [--dynamic-seam] [--delay-frames N]
+//                                    [--live-config CONFIG.json]
 // --bayer synthesizes a BayerRG8 mosaic (RGGB) from the BGR stills, which is
 // what the cameras deliver, so the demosaic path is measured and checked
 // against a full-frame demosaic reference.
 
 #include <malloc.h>
 #include <unistd.h>
+
+#include <cstddef>
 
 #include <algorithm>
 #include <array>
@@ -43,6 +46,7 @@
 
 #include "hikquad/calib_io.hpp"
 #include "hikquad/live/frame.hpp"
+#include "hikquad/live/config.hpp"
 #include "hikquad/live/stitch.hpp"
 #include "hikquad/live/stitch_gpu.hpp"
 #include "hikquad/live/stitch_validate.hpp"
@@ -287,6 +291,11 @@ struct AvmOptions {
     std::string save_path;
     std::string json_path;
     bool allow_invalid_weight_map = false;
+    bool dynamic_seam = false;
+    int delay_frames = 1;
+    // Optional full live config: when set it supplies the stitch block
+    // (dynamic_seam, adaptive_feather) and the calibration/lut roots.
+    std::string live_config;
 };
 
 struct Options {
@@ -364,6 +373,20 @@ bool parseArgs(int argc, char** argv, Options& options) {
             if (value == nullptr) return false;
             options.avm.enabled = true;
             options.avm.backend = value;
+        } else if (arg == "--dynamic-seam") {
+            options.avm.dynamic_seam = true;
+        } else if (arg == "--delay-frames") {
+            const char* value = next("--delay-frames");
+            if (value == nullptr) {
+                return false;
+            }
+            options.avm.delay_frames = std::atoi(value);
+        } else if (arg == "--live-config") {
+            const char* value = next("--live-config");
+            if (value == nullptr) {
+                return false;
+            }
+            options.avm.live_config = value;
         } else if (arg == "--allow-invalid-weight-map") {
             options.avm.enabled = true;
             options.avm.allow_invalid_weight_map = true;
@@ -385,7 +408,8 @@ bool parseArgs(int argc, char** argv, Options& options) {
                 "       bench_stitch --lut-root DIR [--calib DIR] [--out-width W]\n"
                 "                    [--out-height H] [--frames DIR] [--iterations N]\n"
                 "                    [--warmup N] [--backend cpu|gpu] [--save PNG]\n"
-                "                    [--json PATH]\n"
+                "                    [--json PATH] [--dynamic-seam] [--delay-frames N]\n"
+                "                    [--live-config CONFIG.json]\n"
                 "  The --lut-root form benchmarks an avm_pipeline run directory: LUT,\n"
                 "  weights and gain.json all come from DIR/camera_k/, intrinsics from\n"
                 "  --calib (defaults to DIR). Output size is inferred from the LUT\n"
@@ -682,6 +706,26 @@ int runAvmBench(AvmOptions options) {
     config.calibration_dir = calib;
     config.lut_dir = lut_root;
     config.allow_invalid_weight_map = options.allow_invalid_weight_map;
+    if (options.dynamic_seam || !options.live_config.empty()) {
+        if (!options.live_config.empty()) {
+            try {
+                const hikquad::live::LiveConfig live =
+                    hikquad::live::loadLiveConfig(options.live_config);
+                config.dynamic_seam = live.dynamic_seam;
+                if (!live.adaptive_feather.alt_weight_file.empty()) {
+                    config.adaptive_feather = live.adaptive_feather;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "error: cannot load %s: %s\n",
+                             options.live_config.c_str(), e.what());
+                return 2;
+            }
+        }
+        if (options.dynamic_seam) {
+            config.dynamic_seam.enabled = true;
+        }
+        config.dynamic_seam.delay_frames = options.delay_frames;
+    }
 
     struct AvmRunResult {
         bool ok = false;
@@ -691,6 +735,10 @@ int runAvmBench(AvmOptions options) {
         std::vector<double> total_ms;
         std::vector<double> demosaic_ms;
         std::vector<double> blend_ms;
+        std::vector<double> seam_downsample_ms, seam_energy_ms, seam_dp_ms;
+        std::vector<double> seam_smooth_ms, seam_weight_ms, seam_upload_ms, seam_wait_ms;
+        int seam_frames = 0;
+        int seam_fallbacks = 0;
         cv::Mat out;
         long long checksum = 0;
     };
@@ -753,6 +801,16 @@ int runAvmBench(AvmOptions options) {
                     result.upload_ms.push_back(timers.h2d_ms);
                     result.demosaic_ms.push_back(timers.demosaic_ms);
                     result.blend_ms.push_back(timers.fused_ms);
+                    if (timers.seam_active) {
+                        ++result.seam_frames;
+                        result.seam_downsample_ms.push_back(timers.seam_downsample_ms);
+                        result.seam_energy_ms.push_back(timers.seam_energy_ms);
+                        result.seam_dp_ms.push_back(timers.seam_dp_ms);
+                        result.seam_smooth_ms.push_back(timers.seam_smooth_ms);
+                        result.seam_weight_ms.push_back(timers.seam_weight_ms);
+                        result.seam_upload_ms.push_back(timers.seam_upload_ms);
+                        result.seam_wait_ms.push_back(timers.seam_wait_ms);
+                    }
                 } else {
                     result.upload_ms.push_back(0.0);
                 }
@@ -843,6 +901,24 @@ int runAvmBench(AvmOptions options) {
         printStats("demosaic", demosaic_stats);
         printStats("blend", blend_stats);
     }
+    const bool seam_on = !primary.seam_downsample_ms.empty();
+    std::printf("  dynamic seam     %s", seam_on ? "on" : "off");
+    if (config.dynamic_seam.enabled) {
+        std::printf(" (grid_div=%d delay=%d interval=%d)", config.dynamic_seam.grid_div,
+                    config.dynamic_seam.delay_frames, config.dynamic_seam.interval_frames);
+    }
+    std::printf("\n");
+    if (seam_on) {
+        printStats("seam downsample", Stats::from(primary.seam_downsample_ms));
+        printStats("seam energy", Stats::from(primary.seam_energy_ms));
+        printStats("seam dp", Stats::from(primary.seam_dp_ms));
+        printStats("seam smooth", Stats::from(primary.seam_smooth_ms));
+        printStats("seam weight", Stats::from(primary.seam_weight_ms));
+        printStats("seam upload", Stats::from(primary.seam_upload_ms));
+        printStats("seam wait", Stats::from(primary.seam_wait_ms));
+        std::printf("  %-16s %8d solved / %d iterations\n", "seam frames",
+                    primary.seam_frames, options.iterations);
+    }
     std::printf("  %-16s %8.2f fps\n", "fps (stitch p50)", fps);
     if (!options.save_path.empty()) {
         std::printf("  saved            %s\n", options.save_path.c_str());
@@ -873,7 +949,26 @@ int runAvmBench(AvmOptions options) {
     for (size_t i = 0; i < active.hist.size(); ++i) {
         json << (i == 0 ? "" : ",") << active.hist[i];
     }
-    json << "]},\"checksum\":" << checksum << "}";
+    json << "]},\"dynamic_seam\":{\"enabled\":" << (config.dynamic_seam.enabled ? "true" : "false")
+         << ",\"grid_div\":" << config.dynamic_seam.grid_div
+         << ",\"delay_frames\":" << config.dynamic_seam.delay_frames
+         << ",\"interval_frames\":" << config.dynamic_seam.interval_frames
+         << ",\"solved_frames\":" << primary.seam_frames << ",\"stages_ms\":{";
+    if (seam_on) {
+        const Stats ds = Stats::from(primary.seam_downsample_ms);
+        const Stats en = Stats::from(primary.seam_energy_ms);
+        const Stats dp = Stats::from(primary.seam_dp_ms);
+        const Stats sm = Stats::from(primary.seam_smooth_ms);
+        const Stats ww = Stats::from(primary.seam_weight_ms);
+        const Stats up = Stats::from(primary.seam_upload_ms);
+        const Stats wt = Stats::from(primary.seam_wait_ms);
+        json << "\"downsample_p50\":" << ds.p50 << ",\"downsample_p95\":" << ds.p95
+             << ",\"energy_p50\":" << en.p50 << ",\"energy_p95\":" << en.p95
+             << ",\"dp_p50\":" << dp.p50 << ",\"dp_p95\":" << dp.p95
+             << ",\"smooth_p50\":" << sm.p50 << ",\"weight_p50\":" << ww.p50
+             << ",\"upload_p50\":" << up.p50 << ",\"wait_p50\":" << wt.p50;
+    }
+    json << "}},\"checksum\":" << checksum << "}";
     std::printf("  json %s\n", json.str().c_str());
     if (!options.json_path.empty()) {
         std::ofstream file(options.json_path);

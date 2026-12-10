@@ -1,0 +1,826 @@
+#include "gpu_dynamic_seam.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "hikquad/live/dynamic_seam.hpp"
+
+namespace hikquad::live::gpu {
+namespace {
+
+constexpr int kBandSlack = 4;
+constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+
+using Clock = std::chrono::steady_clock;
+
+float msSince(const Clock::time_point& start) {
+    return std::chrono::duration<float, std::milli>(Clock::now() - start).count();
+}
+
+bool cudaOk(cudaError_t status, const char* what, bool warn) {
+    if (status == cudaSuccess) {
+        return true;
+    }
+    if (warn) {
+        (void)dynamicSeamWarnOnce(std::string(what) + " failed (" + cudaGetErrorName(status) +
+                                  ": " + cudaGetErrorString(status) + ")");
+    }
+    (void)cudaGetLastError();
+    return false;
+}
+
+/// Offline SEAM_PAIRS order: the pair list is only used to enumerate which two
+/// cameras share a seam; the left/right role is detected from the weights.
+std::vector<std::pair<int, int>> seamPairsFor(int camera_count) {
+    if (camera_count == 4) {
+        return {{1, 0}, {0, 3}, {3, 2}, {2, 1}};
+    }
+    if (camera_count == 2) {
+        return {{1, 0}};
+    }
+    return {};
+}
+
+std::vector<cv::Mat> makeValidMasks(const std::vector<cv::Mat>& weights, int count) {
+    std::vector<cv::Mat> masks(static_cast<std::size_t>(count));
+    for (int camera = 0; camera < count; ++camera) {
+        const cv::Mat& weight = weights[static_cast<std::size_t>(camera)];
+        cv::Mat mask(weight.rows, weight.cols, CV_8U);
+        for (int y = 0; y < weight.rows; ++y) {
+            const float* src = weight.ptr<float>(y);
+            std::uint8_t* dst = mask.ptr<std::uint8_t>(y);
+            for (int x = 0; x < weight.cols; ++x) {
+                dst[x] = src[x] > 0.0F ? 255U : 0U;
+            }
+        }
+        masks[static_cast<std::size_t>(camera)] = std::move(mask);
+    }
+    return masks;
+}
+
+}  // namespace
+
+void computeSeamRowBounds(const std::uint8_t* band, const float* x_eq, int rows, int cols,
+                          int feather, int corridor, std::vector<int>* low,
+                          std::vector<int>* high) {
+    low->assign(static_cast<std::size_t>(rows), -1);
+    high->assign(static_cast<std::size_t>(rows), -1);
+    const float half = static_cast<float>(feather) * 0.5F;
+    for (int row = 0; row < rows; ++row) {
+        const std::uint8_t* band_row = band + static_cast<std::size_t>(row) * cols;
+        int band_lo = -1;
+        int band_hi = -1;
+        for (int col = 0; col < cols; ++col) {
+            if (band_row[col] != 0) {
+                if (band_lo < 0) {
+                    band_lo = col;
+                }
+                band_hi = col;
+            }
+        }
+        if (band_lo < 0) {
+            continue;
+        }
+        const float center = x_eq[row];
+        const bool finite_center = std::isfinite(center);
+        int lo = static_cast<int>(std::ceil(static_cast<float>(band_lo) + half));
+        int hi = static_cast<int>(std::floor(static_cast<float>(band_hi) - half));
+        if (finite_center) {
+            lo = std::max(lo, static_cast<int>(std::ceil(center - static_cast<float>(corridor))));
+            hi = std::min(hi, static_cast<int>(std::floor(center + static_cast<float>(corridor))));
+        }
+        lo = std::max(lo, 0);
+        hi = std::min(hi, cols - 1);
+        if (lo > hi) {
+            lo = std::max(band_lo + 1, 0);
+            hi = std::min(band_hi - 1, cols - 1);
+            if (finite_center) {
+                lo = std::max(lo,
+                              static_cast<int>(std::ceil(center - static_cast<float>(corridor))));
+                hi = std::min(hi,
+                              static_cast<int>(std::floor(center + static_cast<float>(corridor))));
+            }
+        }
+        if (lo > hi) {
+            continue;
+        }
+        (*low)[static_cast<std::size_t>(row)] = lo;
+        (*high)[static_cast<std::size_t>(row)] = hi;
+    }
+}
+
+DynamicSeamRuntime::DynamicSeamRuntime() = default;
+
+DynamicSeamRuntime::~DynamicSeamRuntime() { shutdown(); }
+
+bool DynamicSeamRuntime::init(const Params& params) {
+    shutdown();
+    params_ = params;
+    cfg_ = params.config;
+    if (!cfg_.enabled) {
+        return false;
+    }
+    camera_count_ = params.camera_count;
+    out_w_ = params.out_w;
+    out_h_ = params.out_h;
+    src_w_ = params.src_w;
+    src_h_ = params.src_h;
+    grid_div_ = cfg_.grid_div;
+    const auto bail = [](const std::string& reason) {
+        (void)dynamicSeamWarnOnce(reason + " -- dynamic seam stays off, static weights are used");
+        return false;
+    };
+    if (camera_count_ < 2 || camera_count_ > kMaxCameras || out_w_ <= 0 || out_h_ <= 0 ||
+        src_w_ <= 0 || src_h_ <= 0) {
+        return bail("invalid engine geometry");
+    }
+    if (grid_div_ < 1 || grid_div_ > 16) {
+        return bail("grid_div out of range");
+    }
+    if (static_cast<int>(params.static_weights.size()) < camera_count_ ||
+        params.host_table == nullptr || params.device_table == nullptr) {
+        return bail("static weights or camera table missing");
+    }
+    const std::vector<std::pair<int, int>> pairs = seamPairsFor(camera_count_);
+    if (pairs.empty()) {
+        return bail("dynamic seam supports 2 or 4 cameras");
+    }
+    gw_ = (out_w_ + grid_div_ - 1) / grid_div_;
+    gh_ = (out_h_ + grid_div_ - 1) / grid_div_;
+    rows_ = gh_;
+    cols_ = gw_;
+    seam_count_ = static_cast<int>(pairs.size());
+
+    // Static base copies: the weight synthesis always restarts from these.
+    static_host_.assign(static_cast<std::size_t>(camera_count_), cv::Mat());
+    for (int camera = 0; camera < camera_count_; ++camera) {
+        static_host_[static_cast<std::size_t>(camera)] =
+            params.static_weights[static_cast<std::size_t>(camera)].clone();
+        static_planes_[camera] = params_.host_table[camera].weight;
+    }
+    valid_masks_ = params.valid_masks.size() >= static_cast<std::size_t>(camera_count_)
+                       ? std::vector<cv::Mat>(params.valid_masks.begin(),
+                                              params.valid_masks.begin() + camera_count_)
+                       : makeValidMasks(static_host_, camera_count_);
+
+    // ---- geometry: equal-weight locus and shared-coverage band --------------
+    seams_.clear();
+    for (const auto& pair : pairs) {
+        Seam seam;
+        seam.camera_a = pair.first;
+        seam.camera_b = pair.second;
+        seam.x_eq_full.assign(static_cast<std::size_t>(out_h_), kNaN);
+        for (int y = 0; y < out_h_; ++y) {
+            const float* wa = static_host_[static_cast<std::size_t>(seam.camera_a)].ptr<float>(y);
+            const float* wb = static_host_[static_cast<std::size_t>(seam.camera_b)].ptr<float>(y);
+            float best = std::numeric_limits<float>::infinity();
+            int best_col = -1;
+            for (int x = 0; x < out_w_; ++x) {
+                if (wa[x] > 0.0F && wb[x] > 0.0F) {
+                    const float diff = std::fabs(wa[x] - wb[x]);
+                    if (diff < best) {
+                        best = diff;
+                        best_col = x;
+                    }
+                }
+            }
+            if (best_col >= 0) {
+                seam.x_eq_full[static_cast<std::size_t>(y)] = static_cast<float>(best_col);
+            }
+        }
+        seam.x_eq_grid.assign(static_cast<std::size_t>(rows_), kNaN);
+        seam.band.assign(static_cast<std::size_t>(rows_) * cols_, 0);
+        int band_cells = 0;
+        for (int r = 0; r < rows_; ++r) {
+            const int oy = std::min(r * grid_div_ + grid_div_ / 2, out_h_ - 1);
+            if (std::isfinite(seam.x_eq_full[static_cast<std::size_t>(oy)])) {
+                seam.x_eq_grid[static_cast<std::size_t>(r)] =
+                    seam.x_eq_full[static_cast<std::size_t>(oy)] / static_cast<float>(grid_div_);
+            }
+            const float* wa = static_host_[static_cast<std::size_t>(seam.camera_a)].ptr<float>(oy);
+            const float* wb = static_host_[static_cast<std::size_t>(seam.camera_b)].ptr<float>(oy);
+            for (int c = 0; c < cols_; ++c) {
+                const int ox = std::min(c * grid_div_ + grid_div_ / 2, out_w_ - 1);
+                if (wa[ox] > 0.0F && wb[ox] > 0.0F) {
+                    seam.band[static_cast<std::size_t>(r) * cols_ + c] = 1;
+                    ++band_cells;
+                }
+            }
+        }
+        // Orientation: the left camera must own the higher weight left of x_eq.
+        for (int y = 0; y < out_h_; ++y) {
+            const float xeq = seam.x_eq_full[static_cast<std::size_t>(y)];
+            if (!std::isfinite(xeq)) {
+                continue;
+            }
+            const int probe = std::max(0, static_cast<int>(xeq) - 4);
+            const float wa = static_host_[static_cast<std::size_t>(seam.camera_a)]
+                                 .ptr<float>(y)[probe];
+            const float wb = static_host_[static_cast<std::size_t>(seam.camera_b)]
+                                 .ptr<float>(y)[probe];
+            if (wa < wb) {
+                std::swap(seam.camera_a, seam.camera_b);
+            }
+            break;
+        }
+        seam.previous_full.assign(static_cast<std::size_t>(out_h_), kNaN);
+        {
+            int finite_rows = 0;
+            for (float value : seam.x_eq_full) {
+                finite_rows += std::isfinite(value) ? 1 : 0;
+            }
+            std::fprintf(stderr,
+                         "INFO dynamic_seam: seam %d cameras %d|%d grid=%dx%d band_cells=%d "
+                         "x_eq_rows=%d\n",
+                         static_cast<int>(seams_.size()), pair.first, pair.second, cols_, rows_,
+                         band_cells, finite_rows);
+        }
+        seams_.push_back(std::move(seam));
+    }
+
+    // ---- device buffers -----------------------------------------------------
+    const std::size_t cells = static_cast<std::size_t>(rows_) * cols_;
+    if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&d_gray_),
+                           sizeof(float) * cells * static_cast<std::size_t>(camera_count_)),
+                "cudaMalloc(seam gray)", true)) {
+        releaseDevice();
+        return false;
+    }
+    for (Seam& seam : seams_) {
+        if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_energy),
+                               sizeof(float) * cells),
+                    "cudaMalloc(seam energy)", true) ||
+            !cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_band),
+                               sizeof(std::uint8_t) * cells),
+                    "cudaMalloc(seam band)", true) ||
+            !cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_x_eq),
+                               sizeof(float) * static_cast<std::size_t>(rows_)),
+                    "cudaMalloc(seam x_eq)", true) ||
+            !cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_path),
+                               sizeof(float) * static_cast<std::size_t>(rows_)),
+                    "cudaMalloc(seam path)", true) ||
+            !cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_back),
+                               sizeof(std::int8_t) * cells),
+                    "cudaMalloc(seam back)", true) ||
+            !cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_parent),
+                               sizeof(int) * static_cast<std::size_t>(rows_)),
+                    "cudaMalloc(seam parent)", true) ||
+            !cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_row_lo),
+                               sizeof(int) * static_cast<std::size_t>(rows_)),
+                    "cudaMalloc(seam row_lo)", true) ||
+            !cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_row_hi),
+                               sizeof(int) * static_cast<std::size_t>(rows_)),
+                    "cudaMalloc(seam row_hi)", true)) {
+            releaseDevice();
+            return false;
+        }
+        // Band and x_eq never change after init; the per-row search window is
+        // derived once here so the DP only walks ~corridor cells per row.
+        std::vector<int> row_low;
+        std::vector<int> row_high;
+        computeSeamRowBounds(seam.band.data(), seam.x_eq_grid.data(), rows_, cols_,
+                             cfg_.feather_px, std::max(1, cfg_.corridor_px / grid_div_), &row_low,
+                             &row_high);
+        if (!cudaOk(cudaMemcpy(seam.d_band, seam.band.data(), sizeof(std::uint8_t) * cells,
+                               cudaMemcpyHostToDevice),
+                    "cudaMemcpy(seam band)", true) ||
+            !cudaOk(cudaMemcpy(seam.d_x_eq, seam.x_eq_grid.data(),
+                               sizeof(float) * static_cast<std::size_t>(rows_),
+                               cudaMemcpyHostToDevice),
+                    "cudaMemcpy(seam x_eq)", true) ||
+            !cudaOk(cudaMemcpy(seam.d_row_lo, row_low.data(),
+                               sizeof(int) * static_cast<std::size_t>(rows_),
+                               cudaMemcpyHostToDevice),
+                    "cudaMemcpy(seam row low)", true) ||
+            !cudaOk(cudaMemcpy(seam.d_row_hi, row_high.data(),
+                               sizeof(int) * static_cast<std::size_t>(rows_),
+                               cudaMemcpyHostToDevice),
+                    "cudaMemcpy(seam row high)", true)) {
+            releaseDevice();
+            return false;
+        }
+    }
+
+    h_path_.assign(static_cast<std::size_t>(seam_count_) * rows_, kNaN);
+    if (!cudaOk(cudaHostAlloc(reinterpret_cast<void**>(&h_path_ptr_),
+                              sizeof(float) * h_path_.size(), cudaHostAllocDefault),
+                "cudaHostAlloc(seam path)", true)) {
+        releaseDevice();
+        return false;
+    }
+
+    // ---- double-buffered weight planes + pinned staging strip ---------------
+    scratch_.clear();
+    for (int camera = 0; camera < camera_count_; ++camera) {
+        scratch_.push_back(static_host_[static_cast<std::size_t>(camera)].clone());
+    }
+    const std::size_t plane_bytes =
+        sizeof(float) * static_cast<std::size_t>(out_w_) * static_cast<std::size_t>(out_h_);
+    for (int i = 0; i < 2 * camera_count_; ++i) {
+        if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&d_planes_[i]), plane_bytes),
+                    "cudaMalloc(seam weight plane)", true)) {
+            releaseDevice();
+            return false;
+        }
+    }
+    staging_cols_ = std::min(out_w_, 2 * cfg_.corridor_px + cfg_.feather_px + 16);
+    staging_row_bytes_ = sizeof(float) * static_cast<std::size_t>(staging_cols_);
+    if (!cudaOk(cudaHostAlloc(reinterpret_cast<void**>(&staging_),
+                              staging_row_bytes_ * static_cast<std::size_t>(out_h_) *
+                                  static_cast<std::size_t>(camera_count_),
+                              cudaHostAllocDefault),
+                "cudaHostAlloc(seam staging)", true)) {
+        releaseDevice();
+        return false;
+    }
+
+    // ---- stream + events ----------------------------------------------------
+    if (!cudaOk(cudaStreamCreateWithFlags(&seam_stream_, cudaStreamNonBlocking),
+                "cudaStreamCreate(seam)", true)) {
+        releaseDevice();
+        return false;
+    }
+    if (!cudaOk(cudaEventCreateWithFlags(&ev_images_, cudaEventDisableTiming),
+                "cudaEventCreate(seam)", true)) {
+        releaseDevice();
+        return false;
+    }
+    for (cudaEvent_t& event : ev_stage_) {
+        if (!cudaOk(cudaEventCreate(&event), "cudaEventCreate(seam stage)", true)) {
+            releaseDevice();
+            return false;
+        }
+    }
+    if (!cudaOk(cudaEventCreate(&ev_copy_begin_), "cudaEventCreate(seam copy)", true) ||
+        !cudaOk(cudaEventCreate(&ev_copy_end_), "cudaEventCreate(seam copy)", true)) {
+        releaseDevice();
+        return false;
+    }
+    events_ready_ = true;
+
+    // Both buffers start as the static weights (a solve on frame N populates
+    // the other buffer before it becomes visible).
+    for (int i = 0; i < 2 * camera_count_; ++i) {
+        const cv::Mat& base = static_host_[static_cast<std::size_t>(i % camera_count_)];
+        if (!cudaOk(cudaMemcpy2DAsync(d_planes_[i],
+                                      sizeof(float) * static_cast<std::size_t>(out_w_),
+                                      base.ptr<float>(0),
+                                      sizeof(float) * static_cast<std::size_t>(base.cols),
+                                      sizeof(float) * static_cast<std::size_t>(out_w_),
+                                      static_cast<std::size_t>(out_h_), cudaMemcpyHostToDevice,
+                                      seam_stream_),
+                    "cudaMemcpy2DAsync(static seam plane)", true)) {
+            releaseDevice();
+            return false;
+        }
+    }
+    if (!cudaOk(cudaStreamSynchronize(seam_stream_), "cudaStreamSynchronize(seam init)", true)) {
+        releaseDevice();
+        return false;
+    }
+
+    ready_ = true;
+    failed_ = false;
+    pending_ = false;
+    buf_ = 0;
+    applied_buffer_ = -1;
+    solved_frames_ = 0;
+    fallback_count_ = 0;
+    timers_ = SeamStageTimers{};
+    filtered_.clear();
+    return true;
+}
+
+void DynamicSeamRuntime::shutdown() {
+    if (seam_stream_ != nullptr) {
+        (void)cudaStreamSynchronize(seam_stream_);
+    }
+    restoreStaticWeights(0);
+    if (seam_stream_ != nullptr) {
+        (void)cudaStreamSynchronize(0);
+    }
+    if (events_ready_) {
+        (void)cudaEventDestroy(ev_images_);
+        for (cudaEvent_t& event : ev_stage_) {
+            (void)cudaEventDestroy(event);
+        }
+        (void)cudaEventDestroy(ev_copy_begin_);
+        (void)cudaEventDestroy(ev_copy_end_);
+        events_ready_ = false;
+    }
+    ev_images_ = nullptr;
+    ev_copy_begin_ = nullptr;
+    ev_copy_end_ = nullptr;
+    for (cudaEvent_t& event : ev_stage_) {
+        event = nullptr;
+    }
+    if (seam_stream_ != nullptr) {
+        (void)cudaStreamDestroy(seam_stream_);
+        seam_stream_ = nullptr;
+    }
+    releaseDevice();
+    ready_ = false;
+    pending_ = false;
+    failed_ = false;
+    applied_buffer_ = -1;
+    have_weights_ = false;
+}
+
+void DynamicSeamRuntime::releaseDevice() {
+    for (int i = 0; i < 2 * camera_count_; ++i) {
+        if (d_planes_[i] != nullptr) {
+            (void)cudaFree(d_planes_[i]);
+            d_planes_[i] = nullptr;
+        }
+    }
+    if (staging_ != nullptr) {
+        (void)cudaFreeHost(staging_);
+        staging_ = nullptr;
+    }
+    if (d_gray_ != nullptr) {
+        (void)cudaFree(d_gray_);
+        d_gray_ = nullptr;
+    }
+    for (Seam& seam : seams_) {
+        if (seam.d_energy != nullptr) {
+            (void)cudaFree(seam.d_energy);
+        }
+        if (seam.d_band != nullptr) {
+            (void)cudaFree(seam.d_band);
+        }
+        if (seam.d_x_eq != nullptr) {
+            (void)cudaFree(seam.d_x_eq);
+        }
+        if (seam.d_path != nullptr) {
+            (void)cudaFree(seam.d_path);
+        }
+        if (seam.d_back != nullptr) {
+            (void)cudaFree(seam.d_back);
+        }
+        if (seam.d_parent != nullptr) {
+            (void)cudaFree(seam.d_parent);
+        }
+        if (seam.d_row_lo != nullptr) {
+            (void)cudaFree(seam.d_row_lo);
+        }
+        if (seam.d_row_hi != nullptr) {
+            (void)cudaFree(seam.d_row_hi);
+        }
+        seam.d_energy = nullptr;
+        seam.d_band = nullptr;
+        seam.d_x_eq = nullptr;
+        seam.d_path = nullptr;
+        seam.d_back = nullptr;
+        seam.d_parent = nullptr;
+        seam.d_row_lo = nullptr;
+        seam.d_row_hi = nullptr;
+    }
+    if (h_path_ptr_ != nullptr) {
+        (void)cudaFreeHost(h_path_ptr_);
+        h_path_ptr_ = nullptr;
+    }
+    h_path_.clear();
+    scratch_.clear();
+    static_host_.clear();
+    valid_masks_.clear();
+    for (float*& plane : static_planes_) {
+        plane = nullptr;
+    }
+}
+
+void DynamicSeamRuntime::restoreStaticWeights(cudaStream_t stream) {
+    if (params_.host_table == nullptr || params_.device_table == nullptr) {
+        return;
+    }
+    for (int camera = 0; camera < camera_count_; ++camera) {
+        if (static_planes_[camera] != nullptr) {
+            params_.host_table[camera].weight = static_planes_[camera];
+        }
+    }
+    const std::size_t bytes = sizeof(CameraBuffers) * static_cast<std::size_t>(camera_count_);
+    if (stream != nullptr) {
+        (void)cudaMemcpyAsync(params_.device_table, params_.host_table, bytes,
+                              cudaMemcpyHostToDevice, stream);
+    } else {
+        (void)cudaMemcpy(params_.device_table, params_.host_table, bytes,
+                         cudaMemcpyHostToDevice);
+    }
+    applied_buffer_ = -1;
+    have_weights_ = false;
+}
+
+bool DynamicSeamRuntime::fail(const char* what, cudaStream_t compute) {
+    if (failed_) {
+        return false;
+    }
+    failed_ = true;
+    ready_ = false;
+    pending_ = false;
+    ++fallback_count_;
+    restoreStaticWeights(compute);
+    (void)dynamicSeamWarnOnce(std::string(what) + " -- falling back to static weights");
+    return false;
+}
+
+bool DynamicSeamRuntime::beginFrame(cudaStream_t compute) {
+    if (!ready_) {
+        return false;
+    }
+    if (!pending_) {
+        return true;
+    }
+    const Clock::time_point wait_begin = Clock::now();
+    const cudaError_t status = cudaEventSynchronize(ev_stage_[4]);
+    timers_.wait_ms = msSince(wait_begin);
+    if (status != cudaSuccess) {
+        return fail("CUDA seam solve failed", compute);
+    }
+    float downsample = 0.0F;
+    float energy = 0.0F;
+    float dp = 0.0F;
+    (void)cudaEventElapsedTime(&downsample, ev_stage_[0], ev_stage_[1]);
+    (void)cudaEventElapsedTime(&energy, ev_stage_[1], ev_stage_[2]);
+    (void)cudaEventElapsedTime(&dp, ev_stage_[2], ev_stage_[3]);
+    timers_.downsample_ms = downsample;
+    timers_.energy_ms = energy;
+    timers_.dp_ms = dp;
+    pending_ = false;
+    return apply(compute);
+}
+
+void DynamicSeamRuntime::afterImages(int frame_index, cudaStream_t compute,
+                                     const cudaEvent_t* image_ready) {
+    if (!ready_ || pending_ || image_ready == nullptr) {
+        return;
+    }
+    if (cfg_.interval_frames > 1 && frame_index % cfg_.interval_frames != 0) {
+        return;
+    }
+    (void)cudaGetLastError();
+    if (!cudaOk(cudaEventRecord(ev_stage_[0], seam_stream_), "cudaEventRecord(seam start)",
+                true)) {
+        (void)fail("cannot start seam solve", compute);
+        return;
+    }
+    for (int camera = 0; camera < camera_count_; ++camera) {
+        if (!cudaOk(cudaStreamWaitEvent(seam_stream_, image_ready[camera], 0),
+                    "cudaStreamWaitEvent(seam)", true)) {
+            (void)fail("cannot order seam solve behind the camera uploads", compute);
+            return;
+        }
+    }
+    (void)cudaEventRecord(ev_images_, seam_stream_);
+
+    const bool use_texture = params_.host_table[0].texture != 0;
+    const std::size_t cells = static_cast<std::size_t>(rows_) * cols_;
+    if (!cudaOk(launchSeamGray(params_.device_table, camera_count_, out_w_, out_h_, src_w_, src_h_,
+                               grid_div_, gw_, gh_, d_gray_, use_texture, seam_stream_),
+                "seam gray kernel", true)) {
+        (void)fail("seam downsample kernel failed", compute);
+        return;
+    }
+    (void)cudaEventRecord(ev_stage_[1], seam_stream_);
+
+    double weight_sum = cfg_.energy.w_color + cfg_.energy.w_grad + cfg_.energy.w_disparity;
+    if (!(weight_sum > 0.0)) {
+        weight_sum = 1.0;
+    }
+    const float inv_scale = static_cast<float>(1.0 / weight_sum);
+    for (int k = 0; k < seam_count_; ++k) {
+        Seam& seam = seams_[static_cast<std::size_t>(k)];
+        const float* gray_a = d_gray_ + static_cast<std::size_t>(seam.camera_a) * cells;
+        const float* gray_b = d_gray_ + static_cast<std::size_t>(seam.camera_b) * cells;
+        if (!cudaOk(launchSeamEnergy(gray_a, gray_b, gw_, gh_,
+                                     static_cast<float>(cfg_.energy.w_color),
+                                     static_cast<float>(cfg_.energy.w_grad), inv_scale,
+                                     seam.d_energy, seam_stream_),
+                    "seam energy kernel", true)) {
+            (void)fail("seam energy kernel failed", compute);
+            return;
+        }
+    }
+    (void)cudaEventRecord(ev_stage_[2], seam_stream_);
+
+    const int corridor_grid = std::max(1, cfg_.corridor_px / std::max(1, grid_div_));
+    for (int k = 0; k < seam_count_; ++k) {
+        Seam& seam = seams_[static_cast<std::size_t>(k)];
+        const std::size_t path_bytes = sizeof(float) * static_cast<std::size_t>(rows_);
+        // All bits set = NaN: rows the DP leaves untouched stay missing.
+        if (!cudaOk(cudaMemsetAsync(seam.d_path, 0xFF, path_bytes, seam_stream_),
+                    "cudaMemsetAsync(seam path)", true)) {
+            (void)fail("seam path reset failed", compute);
+            return;
+        }
+        if (!cudaOk(launchSeamDp(seam.d_energy, seam.d_band, seam.d_x_eq, seam.d_row_lo,
+                                 seam.d_row_hi, rows_, cols_, static_cast<float>(cfg_.lambda),
+                                 static_cast<float>(cfg_.kappa), corridor_grid, seam.d_path,
+                                 seam.d_back, seam.d_parent, seam_stream_),
+                    "seam DP kernel", true)) {
+            (void)fail("seam DP kernel failed", compute);
+            return;
+        }
+        if (!cudaOk(cudaMemcpyAsync(h_path_ptr_ + static_cast<std::size_t>(k) * rows_,
+                                    seam.d_path, path_bytes, cudaMemcpyDeviceToHost,
+                                    seam_stream_),
+                    "cudaMemcpyAsync(seam path)", true)) {
+            (void)fail("seam path read-back failed", compute);
+            return;
+        }
+    }
+    (void)cudaEventRecord(ev_stage_[3], seam_stream_);
+    (void)cudaEventRecord(ev_stage_[4], seam_stream_);
+    ++solved_frames_;
+    pending_ = true;
+
+    if (cfg_.delay_frames <= 0) {
+        // Synchronous mode: the caller gets frame N's seams for frame N.
+        const Clock::time_point wait_begin = Clock::now();
+        if (!cudaOk(cudaEventSynchronize(ev_stage_[4]), "cudaEventSynchronize(seam solve)",
+                    true)) {
+            (void)fail("seam solve failed", compute);
+            return;
+        }
+        timers_.wait_ms = msSince(wait_begin);
+        float downsample = 0.0F;
+        float energy = 0.0F;
+        float dp = 0.0F;
+        (void)cudaEventElapsedTime(&downsample, ev_stage_[0], ev_stage_[1]);
+        (void)cudaEventElapsedTime(&energy, ev_stage_[1], ev_stage_[2]);
+        (void)cudaEventElapsedTime(&dp, ev_stage_[2], ev_stage_[3]);
+        timers_.downsample_ms = downsample;
+        timers_.energy_ms = energy;
+        timers_.dp_ms = dp;
+        pending_ = false;
+        (void)apply(compute);
+    }
+}
+
+bool DynamicSeamRuntime::apply(cudaStream_t compute) {
+    if (copy_events_pending_) {
+        float upload = 0.0F;
+        if (cudaEventElapsedTime(&upload, ev_copy_begin_, ev_copy_end_) == cudaSuccess) {
+            timers_.upload_ms = upload;
+        }
+        copy_events_pending_ = false;
+    }
+    const Clock::time_point smooth_begin = Clock::now();
+    std::vector<std::vector<float>> path_full(static_cast<std::size_t>(seam_count_));
+    filtered_.assign(static_cast<std::size_t>(seam_count_), SeamPath{});
+    const int corridor_grid = std::max(1, cfg_.corridor_px / std::max(1, grid_div_));
+    for (int k = 0; k < seam_count_; ++k) {
+        Seam& seam = seams_[static_cast<std::size_t>(k)];
+        const float* raw = h_path_ptr_ + static_cast<std::size_t>(k) * rows_;
+        SeamPath filtered;
+        filterSeamPath(raw, rows_, cols_, seam.x_eq_grid.data(), corridor_grid, &filtered.path);
+        filtered.missing_rows = 0;
+        int finite = 0;
+        for (float value : filtered.path) {
+            if (!std::isfinite(value)) {
+                ++filtered.missing_rows;
+            } else {
+                ++finite;
+            }
+        }
+        std::vector<float>& full = path_full[static_cast<std::size_t>(k)];
+        full.assign(static_cast<std::size_t>(out_h_), kNaN);
+        const float step = std::fabs(static_cast<float>(cfg_.max_step_px));
+        for (int y = 0; y < out_h_; ++y) {
+            const int r = std::min(y / grid_div_, rows_ - 1);
+            const float grid = filtered.path[static_cast<std::size_t>(r)];
+            if (!std::isfinite(grid)) {
+                continue;
+            }
+            float x = grid * static_cast<float>(grid_div_) +
+                      static_cast<float>(grid_div_) * 0.5F;
+            x = std::clamp(x, 0.0F, static_cast<float>(out_w_ - 1));
+            const float previous = seam.previous_full[static_cast<std::size_t>(y)];
+            if (step > 0.0F && std::isfinite(previous)) {
+                const float delta = x - previous;
+                if (std::fabs(delta) > step) {
+                    x = previous + (delta > 0.0F ? step : -step);
+                }
+            }
+            full[static_cast<std::size_t>(y)] = x;
+            seam.previous_full[static_cast<std::size_t>(y)] = x;
+        }
+        (void)static_cast<int>(finite);
+        seam.filtered = std::move(filtered);
+        filtered_[static_cast<std::size_t>(k)] = seam.filtered;
+    }
+    timers_.smooth_ms = msSince(smooth_begin);
+
+    // ---- rewrite the feather band of the scratch planes ---------------------
+    const Clock::time_point weight_begin = Clock::now();
+    for (int k = 0; k < seam_count_; ++k) {
+        const Seam& seam = seams_[static_cast<std::size_t>(k)];
+        (void)applySeamBandWeights(&scratch_, valid_masks_, static_host_, seam.camera_a,
+                                   seam.camera_b, path_full[static_cast<std::size_t>(k)],
+                                   cfg_.feather_px);
+    }
+    for (int k = 0; k < seam_count_; ++k) {
+        const Seam& seam = seams_[static_cast<std::size_t>(k)];
+        const SeamWeightCheck check = checkSeamWeights(
+            scratch_, valid_masks_, static_host_, seam.camera_a, seam.camera_b,
+            path_full[static_cast<std::size_t>(k)], cfg_.feather_px);
+        if (!check.ok) {
+            std::fprintf(stderr,
+                         "WARN dynamic_seam: weight check seam %d bad_sum=%lld bad_map=%lld "
+                         "max_sum_error=%.3g\n",
+                         k, static_cast<long long>(check.bad_sum),
+                         static_cast<long long>(check.bad_map), check.max_sum_error);
+            return fail("dynamic seam weights violate sum-to-one or map validity", compute);
+        }
+    }
+    timers_.weight_write_ms = msSince(weight_begin);
+
+    // ---- upload only the changed column bands ------------------------------
+    std::vector<int> first(static_cast<std::size_t>(camera_count_), out_w_);
+    std::vector<int> last(static_cast<std::size_t>(camera_count_), -1);
+    const int slack = std::max(0, cfg_.feather_px / 2 + kBandSlack);
+    for (int k = 0; k < seam_count_; ++k) {
+        Seam& seam = seams_[static_cast<std::size_t>(k)];
+        int lo = out_w_;
+        int hi = -1;
+        for (int y = 0; y < out_h_; ++y) {
+            const float x = path_full[static_cast<std::size_t>(k)][static_cast<std::size_t>(y)];
+            if (!std::isfinite(x)) {
+                continue;
+            }
+            lo = std::min(lo, static_cast<int>(std::floor(x)) - slack);
+            hi = std::max(hi, static_cast<int>(std::ceil(x)) + slack);
+        }
+        if (hi < lo) {
+            continue;
+        }
+        lo = std::max(0, lo);
+        hi = std::min(out_w_ - 1, hi);
+        for (int camera : {seam.camera_a, seam.camera_b}) {
+            first[static_cast<std::size_t>(camera)] =
+                std::min(first[static_cast<std::size_t>(camera)], lo);
+            last[static_cast<std::size_t>(camera)] =
+                std::max(last[static_cast<std::size_t>(camera)], hi);
+        }
+        seam.first_col = lo;
+        seam.last_col = hi;
+    }
+    if (events_ready_) {
+        (void)cudaEventRecord(ev_copy_begin_, compute);
+    }
+    const int target = buf_ * camera_count_;
+    for (int camera = 0; camera < camera_count_; ++camera) {
+        const int lo = first[static_cast<std::size_t>(camera)];
+        const int hi = last[static_cast<std::size_t>(camera)];
+        if (hi < lo) {
+            continue;
+        }
+        const cv::Mat& plane = scratch_[static_cast<std::size_t>(camera)];
+        std::uint8_t* strips = staging_ + static_cast<std::size_t>(camera) * staging_row_bytes_ *
+                                             static_cast<std::size_t>(out_h_);
+        for (int start = lo; start <= hi; start += staging_cols_) {
+            const int width = std::min(staging_cols_, hi - start + 1);
+            for (int y = 0; y < out_h_; ++y) {
+                std::memcpy(strips + static_cast<std::size_t>(y) * staging_row_bytes_,
+                            plane.ptr<float>(y) + start,
+                            sizeof(float) * static_cast<std::size_t>(width));
+            }
+            if (!cudaOk(cudaMemcpy2DAsync(
+                            d_planes_[target + camera] + static_cast<std::size_t>(start),
+                            sizeof(float) * static_cast<std::size_t>(out_w_), strips,
+                            staging_row_bytes_, sizeof(float) * static_cast<std::size_t>(width),
+                            static_cast<std::size_t>(out_h_), cudaMemcpyHostToDevice, compute),
+                        "cudaMemcpy2DAsync(seam band)", true)) {
+                return fail("seam weight upload failed", compute);
+            }
+        }
+    }
+    if (events_ready_) {
+        (void)cudaEventRecord(ev_copy_end_, compute);
+    }
+    copy_events_pending_ = true;
+
+    // ---- publish: point the camera table at the freshly written buffer ------
+    for (int camera = 0; camera < camera_count_; ++camera) {
+        params_.host_table[camera].weight = d_planes_[target + camera];
+    }
+    if (!cudaOk(cudaMemcpyAsync(params_.device_table, params_.host_table,
+                                sizeof(CameraBuffers) * static_cast<std::size_t>(camera_count_),
+                                cudaMemcpyHostToDevice, compute),
+                "cudaMemcpyAsync(seam table)", true)) {
+        return fail("camera table switch failed", compute);
+    }
+    applied_buffer_ = buf_;
+    have_weights_ = true;
+    buf_ ^= 1;
+    timers_.solved = true;
+    return true;
+}
+
+}  // namespace hikquad::live::gpu

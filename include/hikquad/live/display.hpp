@@ -28,6 +28,11 @@ struct DisplaySinkConfig {
     int height = 512;
     double fps = 20.0;
     int jpeg_quality = 80;
+    // JPEG encode backend: "nvjpeg" (CUDA GPU, default) or "opencv"
+    // (cv::imencode; also the automatic fallback when nvJPEG cannot start).
+    std::string jpeg_backend = "nvjpeg";
+    // Chroma subsampling for both backends: "420" (default), "422", "444".
+    std::string jpeg_subsampling = "420";
     int port = 8080;
     int bitrate_bps = 6000000;
     bool verbose = false;

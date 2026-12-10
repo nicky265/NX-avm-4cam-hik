@@ -56,6 +56,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "hikquad/live/display_web_page.hpp"
+#include "hikquad/live/jpeg_encoder.hpp"
 
 namespace hikquad::live {
 namespace {
@@ -304,6 +305,9 @@ struct MjpegSink::Impl {
     std::atomic<std::uint64_t> stream_frames_sent{0};
     std::atomic<std::uint64_t> stream_bytes_sent{0};
     std::atomic<std::uint64_t> encoder_errors{0};
+    std::atomic<std::uint64_t> jpeg_fallbacks{0};  // nvjpeg -> opencv switches
+    std::atomic<int> encoder_kind{1};              // 0 = opencv, 1 = nvjpeg
+    std::string encoder_init_warning;
     std::atomic<int> clients{0};
     std::atomic<int> consecutive_errors{0};
 
@@ -332,6 +336,10 @@ struct MjpegSink::Impl {
     std::atomic<std::uint64_t> camera_stream_frames_sent{0};
     std::mutex camera_wake_mutex;
     std::condition_variable camera_wake_cv;
+
+    // Owned by the encoder thread once start() returns; only that thread
+    // replaces it, so encode() needs no lock. statusJson reads the atomic kind.
+    std::unique_ptr<JpegEncoder> encoder;
 
     std::thread encoder_thread;
     std::thread accept_thread;
@@ -371,14 +379,29 @@ struct MjpegSink::Impl {
 
             const auto encode_begin = Clock::now();
             std::vector<unsigned char> jpeg;
-            bool ok = false;
+            std::string encode_error;
+            bool ok = encoder != nullptr && encoder->encode(frame, &jpeg, &encode_error);
+            if (!ok && encoder_kind.load() == 1 && encoder != nullptr) {
+                // A configured nvJPEG backend that fails at runtime (e.g. CUDA
+                // OOM) must not kill the stream: switch to OpenCV once, loudly,
+                // and keep the same quality/subsampling contract.
+                std::fprintf(stderr,
+                             "[mjpeg] WARN nvJPEG encode failed (%s); switching to OpenCV\n",
+                             encode_error.empty() ? "unknown error" : encode_error.c_str());
+                JpegEncoderConfig fallback;
+                fallback.backend = "opencv";
+                fallback.subsampling = config.jpeg_subsampling;
+                fallback.quality = config.jpeg_quality;
+                encoder = JpegEncoder::create(fallback, nullptr);
+                encoder_kind.store(0);
+                jpeg_fallbacks.fetch_add(1);
+                encode_error.clear();
+                ok = encoder != nullptr && encoder->encode(frame, &jpeg, &encode_error);
+            }
             try {
-                const int quality =
-                    std::clamp(config.jpeg_quality <= 0 ? 80 : config.jpeg_quality, 1, 100);
-                const std::vector<int> params{cv::IMWRITE_JPEG_QUALITY, quality};
-                ok = cv::imencode(".jpg", frame, jpeg, params) && !jpeg.empty();
                 if (!ok) {
-                    throw std::runtime_error("cv::imencode returned no data");
+                    throw std::runtime_error(encode_error.empty() ? "JPEG encode failed"
+                                                                  : encode_error);
                 }
             } catch (const std::exception& error) {
                 encoder_errors.fetch_add(1);
@@ -428,9 +451,10 @@ struct MjpegSink::Impl {
             }
             jpeg_cv.notify_all();
             if (config.verbose && (seq % 20 == 0)) {
-                std::fprintf(stderr, "[mjpeg] seq=%llu encode=%.2fms q=%d\n",
+                std::fprintf(stderr, "[mjpeg] seq=%llu encode=%.2fms q=%d backend=%s\n",
                              static_cast<unsigned long long>(seq), encode_ms,
-                             config.jpeg_quality);
+                             config.jpeg_quality,
+                             encoder != nullptr ? encoder->name() : "none");
             }
         }
     }
@@ -614,6 +638,12 @@ struct MjpegSink::Impl {
              << ",\"width\":" << config.width
              << ",\"height\":" << config.height
              << ",\"jpeg_quality\":" << config.jpeg_quality
+             << ",\"jpeg_backend\":\""
+             << (encoder_kind.load() == 1 ? "nvjpeg" : "opencv") << "\""
+             << ",\"jpeg_backend_configured\":\"" << jsonEscape(config.jpeg_backend) << "\""
+             << ",\"jpeg_subsampling\":\"" << jsonEscape(config.jpeg_subsampling) << "\""
+             << ",\"jpeg_fallbacks\":" << jpeg_fallbacks.load()
+             << ",\"jpeg_init_warning\":\"" << jsonEscape(encoder_init_warning) << "\""
              << ",\"port\":" << bound_port
              << ",\"uptime_s\":" << fixed2(uptime_s)
              << ",\"frames_pushed\":" << snapshot.frames_pushed
@@ -1085,6 +1115,25 @@ bool MjpegSink::start(const DisplaySinkConfig& config, std::string* error) {
     if (impl_->config.jpeg_quality <= 0 || impl_->config.jpeg_quality > 100) {
         impl_->config.jpeg_quality = 80;
     }
+    {
+        JpegEncoderConfig encoder_config;
+        encoder_config.backend = impl_->config.jpeg_backend;
+        encoder_config.subsampling = impl_->config.jpeg_subsampling;
+        encoder_config.quality = impl_->config.jpeg_quality;
+        std::string warn;
+        impl_->encoder = JpegEncoder::create(encoder_config, &warn);
+        impl_->encoder_init_warning = warn;
+        impl_->encoder_kind.store(impl_->encoder->name()[0] == 'n' ? 1 : 0);
+        if (!warn.empty()) {
+            std::fprintf(stderr, "[mjpeg] WARN %s\n", warn.c_str());
+        }
+        if (impl_->config.verbose) {
+            std::fprintf(stderr,
+                         "[mjpeg] jpeg backend=%s subsampling=%s quality=%d\n",
+                         impl_->encoder->name(), impl_->config.jpeg_subsampling.c_str(),
+                         impl_->config.jpeg_quality);
+        }
+    }
     impl_->stats = DisplaySinkStats{};
     impl_->last_error.clear();
     impl_->latest_jpeg.reset();
@@ -1094,6 +1143,7 @@ bool MjpegSink::start(const DisplaySinkConfig& config, std::string* error) {
     impl_->pending_frame.release();
     impl_->encoder_errors.store(0);
     impl_->consecutive_errors.store(0);
+    impl_->jpeg_fallbacks.store(0);
     impl_->http_requests.store(0);
     impl_->stream_frames_sent.store(0);
     impl_->stream_bytes_sent.store(0);

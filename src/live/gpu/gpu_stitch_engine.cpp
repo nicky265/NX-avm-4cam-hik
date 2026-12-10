@@ -38,6 +38,7 @@
 #include "hikquad/live/stitch_validate.hpp"
 #include "hikquad/lut.hpp"
 
+#include "gpu_dynamic_seam.hpp"
 #include "gpu_stitch_internal.hpp"
 
 namespace hikquad::live {
@@ -229,6 +230,9 @@ struct GpuStitchEngine::Impl {
     std::vector<gpu::CameraBuffers> cam_table;
     std::unique_ptr<MotionFeatherGate> gate;
     bool adaptive_active = false;
+    // Optional per-frame seam solving (stitch.dynamic_seam.enabled).
+    std::unique_ptr<gpu::DynamicSeamRuntime> seam;
+    long long frame_index = 0;
 
     uchar3* d_out = nullptr;
     std::size_t out_bytes = 0;
@@ -252,6 +256,9 @@ struct GpuStitchEngine::Impl {
     void release() noexcept {
         if (device_ready) {
             (void)cudaSetDevice(device_id);
+        }
+        if (seam != nullptr) {
+            seam.reset();  // restores the static weight pointers before we free
         }
         for (Camera& cam : cameras) {
             gpu::destroyTexture(cam.texture);
@@ -1023,6 +1030,56 @@ struct GpuStitchEngine::Impl {
         if (adaptive_enabled) {
             gate = std::make_unique<MotionFeatherGate>(config.adaptive_feather);
         }
+
+        // 7. Optional per-frame dynamic seam. Any failure here only disables
+        //    the feature: configure() still succeeds on the static weights.
+        if (config.dynamic_seam.enabled) {
+            if (adaptive_enabled) {
+                (void)dynamicSeamWarnOnce(
+                    "adaptive_feather and dynamic_seam are both enabled; dynamic_seam wins and "
+                    "the static rest weights are used as the base");
+            }
+            gpu::DynamicSeamRuntime::Params params;
+            params.config = config.dynamic_seam;
+            params.camera_count = camera_count;
+            params.out_w = out_w;
+            params.out_h = out_h;
+            params.src_w = src_w;
+            params.src_h = src_h;
+            params.static_weights = host_weights;
+            params.valid_masks.clear();
+            for (int camera = 0; camera < camera_count; ++camera) {
+                cv::Mat mask(static_cast<int>(out_h), static_cast<int>(out_w), CV_8U);
+                for (int y = 0; y < mask.rows; ++y) {
+                    const float* src_row =
+                        host_weights[static_cast<std::size_t>(camera)].ptr<float>(y);
+                    std::uint8_t* dst_row = mask.ptr<std::uint8_t>(y);
+                    for (int x = 0; x < mask.cols; ++x) {
+                        dst_row[x] = src_row[x] > 0.0F ? 255U : 0U;
+                    }
+                }
+                params.valid_masks.push_back(std::move(mask));
+            }
+            params.host_table = cam_table.data();
+            params.device_table = d_cam_buffers;
+            auto runtime = std::make_unique<gpu::DynamicSeamRuntime>();
+            if (runtime->init(params)) {
+                if (adaptive_enabled) {
+                    gate.reset();
+                    adaptive_active = false;
+                }
+                seam = std::move(runtime);
+                std::fprintf(stderr,
+                             "INFO GpuStitchEngine: dynamic_seam enabled (grid_div=%d, "
+                             "corridor=%d, feather=%d, interval=%d, delay=%d)\n",
+                             config.dynamic_seam.grid_div, config.dynamic_seam.corridor_px,
+                             config.dynamic_seam.feather_px,
+                             config.dynamic_seam.interval_frames,
+                             config.dynamic_seam.delay_frames);
+            } else {
+                seam.reset();
+            }
+        }
         return true;
     }
 
@@ -1105,7 +1162,7 @@ struct GpuStitchEngine::Impl {
         // transition rewrites the per-camera weight pointer in the tiny host
         // table and re-uploads only that table (64 bytes/camera); the map,
         // image and texture pointers are untouched.
-        if (gate) {
+        if (gate && !(seam != nullptr && seam->requested())) {
             MotionSample sample;
             if (gate->update(set, &sample) && sample.valid && sample.switched) {
                 const bool motion = sample.motion_active;
@@ -1127,6 +1184,13 @@ struct GpuStitchEngine::Impl {
                              sample.threshold, sample.baseline,
                              config.adaptive_feather.hysteresis_frames);
             }
+        }
+
+        // Dynamic seam: apply the weights solved on a previous frame (delay=1)
+        // or the synchronous solve of this frame (delay=0). The runtime owns
+        // the camera-table switch and re-uploads only the changed bands.
+        if (seam != nullptr && seam->ready()) {
+            (void)seam->beginFrame(streams[0]);
         }
 
         (void)cudaGetLastError();  // clear any stale status from a previous frame
@@ -1319,6 +1383,10 @@ struct GpuStitchEngine::Impl {
         ring_slot = (ring_slot + 1) % ring_slots;
 
         cudaStream_t compute = streams[0];
+        if (seam != nullptr && seam->ready()) {
+            seam->afterImages(static_cast<int>(frame_index), compute, ev_cam);
+        }
+        ++frame_index;
         for (int camera = 0; camera < camera_count; ++camera) {
             const cudaError_t status = cudaStreamWaitEvent(compute, ev_cam[camera], 0);
             if (!cudaOk(status, "cudaStreamWaitEvent", error)) {
@@ -1388,6 +1456,17 @@ struct GpuStitchEngine::Impl {
             timers.total_ms =
                 std::chrono::duration<float, std::milli>(wall_end - wall_begin).count();
             timers.upload_cpu_ms = upload_cpu_ms;
+            if (seam != nullptr && seam->ready()) {
+                const gpu::SeamStageTimers& stages = seam->lastTimers();
+                timers.seam_active = stages.solved;
+                timers.seam_downsample_ms = stages.downsample_ms;
+                timers.seam_energy_ms = stages.energy_ms;
+                timers.seam_dp_ms = stages.dp_ms;
+                timers.seam_smooth_ms = stages.smooth_ms;
+                timers.seam_weight_ms = stages.weight_write_ms;
+                timers.seam_upload_ms = stages.upload_ms;
+                timers.seam_wait_ms = stages.wait_ms;
+            }
             g_last_timers = timers;
         }
         return true;

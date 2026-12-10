@@ -12,12 +12,14 @@
 // Coordinate field additions with the architect/Lead; this file is frozen for P1.
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
 #include "hikquad/live/adaptive_feather.hpp"
 #include "hikquad/live/auto_exposure.hpp"
 #include "hikquad/live/display.hpp"
+#include "hikquad/live/dynamic_seam.hpp"
 #include "hikquad/live/frame_source.hpp"
 #include "hikquad/live/stats.hpp"
 
@@ -69,6 +71,11 @@ struct LiveConfig {
     /// (weight_motion.bin, N=32). Disabled by default: with enabled=false the
     /// engines load exactly one weight set and behave as before.
     AdaptiveFeatherConfig adaptive_feather;
+    /// stitch.dynamic_seam: per-frame seam finding (default off). When enabled
+    /// the seam is re-solved every interval_frames frames and the hard-cut
+    /// feather is rewritten over the static weights; enabled=false keeps the
+    /// historical pipeline bit-for-bit.
+    DynamicSeamConfig dynamic_seam;
     /// sync.max_skew_ms / sync.max_age_ms: allowed spread of exposure midpoints
     /// inside one frame set, and how stale a set may be. Free-run cameras only
     /// pair when the window covers their phase spread, so these must match the

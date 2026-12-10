@@ -248,6 +248,30 @@ LiveConfig loadLiveConfig(const std::string& path) {
             af.motion_threshold =
                 numberOr(adaptive, "motion_threshold", af.motion_threshold);
         }
+        // stitch.dynamic_seam{}: per-frame DP seam + hard-cut feather rewrite.
+        // Every key is optional and the defaults reproduce the config block in
+        // config/live-avm-v3-3072x768.json.
+        const cv::FileNode dynamic = stitch["dynamic_seam"];
+        if (!dynamic.isNone()) {
+            DynamicSeamConfig& ds = config.dynamic_seam;
+            ds.enabled = boolOr(dynamic, "enabled", ds.enabled);
+            ds.grid_div = intOr(dynamic, "grid_div", ds.grid_div);
+            ds.corridor_px = intOr(dynamic, "corridor_px", ds.corridor_px);
+            ds.feather_px = intOr(dynamic, "feather_px", ds.feather_px);
+            ds.interval_frames = intOr(dynamic, "interval_frames", ds.interval_frames);
+            ds.delay_frames = intOr(dynamic, "delay_frames", ds.delay_frames);
+            ds.lambda = numberOr(dynamic, "lambda", ds.lambda);
+            ds.kappa = numberOr(dynamic, "kappa", ds.kappa);
+            ds.max_step_px = numberOr(dynamic, "max_step_px", ds.max_step_px);
+            const cv::FileNode energy = dynamic["energy"];
+            if (!energy.isNone()) {
+                ds.energy.w_color = numberOr(energy, "w_color", ds.energy.w_color);
+                ds.energy.w_grad = numberOr(energy, "w_grad", ds.energy.w_grad);
+                ds.energy.w_disparity =
+                    numberOr(energy, "w_disparity", ds.energy.w_disparity);
+                ds.energy.sigma_d_px = numberOr(energy, "sigma_d_px", ds.energy.sigma_d_px);
+            }
+        }
         // AE's absolute motion gate and the legacy feather threshold mean the
         // same thing, so mirror only the legacy value; the normalized path has
         // no absolute counterpart and must not silently rewrite AE's default.
@@ -291,6 +315,10 @@ LiveConfig loadLiveConfig(const std::string& path) {
         config.display.out_path = stringOr(display, "out_path", config.display.out_path);
         config.display.jpeg_quality =
             intOr(display, "jpeg_quality", config.display.jpeg_quality);
+        config.display.jpeg_backend =
+            lower(stringOr(display, "jpeg_backend", config.display.jpeg_backend));
+        config.display.jpeg_subsampling = lower(
+            stringOr(display, "jpeg_subsampling", config.display.jpeg_subsampling));
         config.display.port = intOr(display, "port", config.display.port);
         config.display.bitrate_bps = intOr(display, "bitrate_bps", config.display.bitrate_bps);
         config.display.camera_stream_fps =
@@ -382,6 +410,34 @@ LiveConfig loadLiveConfig(const std::string& path) {
         require(!af.alt_weight_file.empty(),
                 "stitch.adaptive_feather.alt_weight_file must not be empty");
     }
+    if (config.dynamic_seam.enabled) {
+        const DynamicSeamConfig& ds = config.dynamic_seam;
+        require(config.stitch_backend == "gpu",
+                "stitch.dynamic_seam requires stitch.backend gpu");
+        require(ds.grid_div >= 1 && ds.grid_div <= 16,
+                "stitch.dynamic_seam.grid_div must be 1..16");
+        require(ds.corridor_px >= 1, "stitch.dynamic_seam.corridor_px must be >= 1");
+        require(ds.feather_px >= 2, "stitch.dynamic_seam.feather_px must be >= 2");
+        require(ds.interval_frames >= 1,
+                "stitch.dynamic_seam.interval_frames must be >= 1");
+        require(ds.delay_frames == 0 || ds.delay_frames == 1,
+                "stitch.dynamic_seam.delay_frames must be 0 or 1");
+        require(std::isfinite(ds.lambda) && ds.lambda >= 0.0,
+                "stitch.dynamic_seam.lambda must be >= 0");
+        require(std::isfinite(ds.kappa) && ds.kappa >= 0.0,
+                "stitch.dynamic_seam.kappa must be >= 0");
+        require(std::isfinite(ds.max_step_px),
+                "stitch.dynamic_seam.max_step_px must be finite");
+        const double weight_sum =
+            ds.energy.w_color + ds.energy.w_grad + ds.energy.w_disparity;
+        require(std::isfinite(weight_sum) && weight_sum > 0.0,
+                "stitch.dynamic_seam.energy weights must sum to > 0");
+        require(ds.energy.w_color >= 0.0 && ds.energy.w_grad >= 0.0 &&
+                    ds.energy.w_disparity >= 0.0,
+                "stitch.dynamic_seam.energy weights must be >= 0");
+        require(std::isfinite(ds.energy.sigma_d_px) && ds.energy.sigma_d_px > 0.0,
+                "stitch.dynamic_seam.energy.sigma_d_px must be > 0");
+    }
     require(config.stitch_backend != "none" || config.display.backend == "none",
             "stitch backend none only supports display backend none, got '" +
                 config.display.backend + "'");
@@ -390,6 +446,15 @@ LiveConfig loadLiveConfig(const std::string& path) {
                 config.display.backend == "webrtc",
             "display backend must be none|file|mjpeg|rtsp|webrtc, got '" +
                 config.display.backend + "'");
+    require(config.display.jpeg_backend == "nvjpeg" ||
+                config.display.jpeg_backend == "opencv",
+            "display.jpeg_backend must be nvjpeg|opencv, got '" +
+                config.display.jpeg_backend + "'");
+    require(config.display.jpeg_subsampling == "420" ||
+                config.display.jpeg_subsampling == "422" ||
+                config.display.jpeg_subsampling == "444",
+            "display.jpeg_subsampling must be 420|422|444, got '" +
+                config.display.jpeg_subsampling + "'");
     if (config.source == "replay") {
         require(!config.replay.dir.empty(), "replay.dir must not be empty");
     }

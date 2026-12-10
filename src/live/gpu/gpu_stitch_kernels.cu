@@ -278,6 +278,193 @@ __global__ void __launch_bounds__(256) fusedRemapBlendKernel(
     out[idx] = make_uchar3(roundClamp(acc.x), roundClamp(acc.y), roundClamp(acc.z));
 }
 
+
+// ---- dynamic seam kernels -------------------------------------------------
+
+__device__ __forceinline__ float grayAt(const float* __restrict__ gray, int gw, int gh, int x,
+                                        int y) {
+    x = min(max(x, 0), gw - 1);
+    y = min(max(y, 0), gh - 1);
+    return gray[y * gw + x];
+}
+
+template <bool USE_TEXTURE>
+__global__ void seamGrayKernel(const CameraBuffers* __restrict__ cams, int count, int out_w,
+                               int out_h, int src_w, int src_h, int grid_div, int gw, int gh,
+                               float* __restrict__ gray) {
+    const int cells = gw * gh;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= cells) {
+        return;
+    }
+    const int gy = idx / gw;
+    const int gx = idx - gy * gw;
+    const int oy = min(gy * grid_div + grid_div / 2, out_h - 1);
+    const int ox = min(gx * grid_div + grid_div / 2, out_w - 1);
+    const int oidx = oy * out_w + ox;
+    for (int i = 0; i < count; ++i) {
+        const CameraBuffers& cam = cams[i];
+        float value = -1.0F;
+        const float w = cam.weight[oidx];
+        if (w > 0.0F) {
+            const ushort2 m = cam.map[oidx];
+            if (m.x != kMapInvalid) {
+                const float mx = static_cast<float>(m.x) * kMapFixedScale;
+                const float my = static_cast<float>(m.y) * kMapFixedScale;
+                float4 s;
+                if (USE_TEXTURE) {
+                    s = tex2D<float4>(cam.texture, (mx + 0.5F) / static_cast<float>(src_w),
+                                      (my + 0.5F) / static_cast<float>(src_h));
+                    s.x *= 255.0F;
+                    s.y *= 255.0F;
+                    s.z *= 255.0F;
+                } else {
+                    s = sampleLdg(cam.image, cam.image_pitch, src_w, src_h, mx, my);
+                }
+                // BGRx in memory: x=B, y=G, z=R.
+                value = 0.114F * s.x + 0.587F * s.y + 0.299F * s.z;
+            }
+        }
+        gray[static_cast<std::size_t>(i) * cells + idx] = value;
+    }
+}
+
+__global__ void seamEnergyKernel(const float* __restrict__ gray_a,
+                                 const float* __restrict__ gray_b, int gw, int gh, float w_color,
+                                 float w_grad, float inv_scale, float* __restrict__ energy) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= gw * gh) {
+        return;
+    }
+    const int gy = idx / gw;
+    const int gx = idx - gy * gw;
+    const float a = gray_a[idx];
+    const float b = gray_b[idx];
+    if (!(a >= 0.0F) || !(b >= 0.0F)) {
+        energy[idx] = 1.0e6F;
+        return;
+    }
+    const float color = fabsf(a - b) * (1.0F / 255.0F);
+    const float ax = (grayAt(gray_a, gw, gh, gx + 1, gy) - grayAt(gray_a, gw, gh, gx - 1, gy)) * 0.5F;
+    const float ay = (grayAt(gray_a, gw, gh, gx, gy + 1) - grayAt(gray_a, gw, gh, gx, gy - 1)) * 0.5F;
+    const float bx = (grayAt(gray_b, gw, gh, gx + 1, gy) - grayAt(gray_b, gw, gh, gx - 1, gy)) * 0.5F;
+    const float by = (grayAt(gray_b, gw, gh, gx, gy + 1) - grayAt(gray_b, gw, gh, gx, gy - 1)) * 0.5F;
+    const float ex = ax - bx;
+    const float ey = ay - by;
+    const float grad = sqrtf(ex * ex + ey * ey) * (1.0F / 128.0F);
+    energy[idx] = (w_color * color + w_grad * grad) * inv_scale;
+}
+
+// One thread per block: the DP scan is inherently serial per row, and a single
+// column-parallel block would need a barrier per row. With four seams on four
+// SMs this still overlaps, and the numbers stay identical to the CPU reference.
+// Column-parallel DP: one block per seam, rows serial, columns strided by the
+// block. row_lo/row_hi hold the per-row search window computed once on the host
+// (band scan + feather/corridor clamp), so each row only touches ~corridor
+// cells; a single-threaded port costs >10 ms on Orin because the band scan walks
+// the full 768-column grid with one dependent global load at a time.
+__global__ void seamDpKernel(const float* __restrict__ energy,
+                             const std::uint8_t* __restrict__ band,
+                             const float* __restrict__ x_eq,
+                             const int* __restrict__ row_lo,
+                             const int* __restrict__ row_hi, int rows, int cols, float lambda,
+                             float kappa, int corridor, float* __restrict__ path,
+                             std::int8_t* __restrict__ back, int* __restrict__ parent) {
+    extern __shared__ float sh[];
+    float* previous = sh;         // costs of the previous row with a band
+    float* current = sh + cols;   // costs of the current row
+    const float big = 1.0e6F;
+    int prev_lo = 0;
+    int prev_hi = -1;
+    int prev_count = 0;
+    int prev_valid_row = -1;
+
+    for (int row = 0; row < rows; ++row) {
+        const int low = row_lo[row];
+        const int high = row_hi[row];
+        if (low < 0 || high < low) {
+            continue;
+        }
+        const int base = row * cols;
+        const int count = high - low + 1;
+        const float center = x_eq[row];
+        const bool finite_center = isfinite(center);
+        __syncthreads();
+        for (int i = threadIdx.x; i < count; i += blockDim.x) {
+            const int col = low + i;
+            float value = energy[base + col];
+            if (band[base + col] == 0 || !isfinite(value)) {
+                value = big;
+            }
+            if (prev_count == 0) {
+                back[base + col] = 0;
+                if (finite_center) {
+                    const float scale = kappa / fmaxf(static_cast<float>(corridor), 1.0F);
+                    value += scale * fabsf(static_cast<float>(col) - center);
+                }
+            } else {
+                float best = INFINITY;
+                int choice = 0;
+                for (int shift = -1; shift <= 1; ++shift) {
+                    const int parent_col = col + shift;
+                    if (parent_col < prev_lo || parent_col > prev_hi) {
+                        continue;
+                    }
+                    const float candidate =
+                        previous[parent_col - prev_lo] + (shift == 0 ? 0.0F : lambda);
+                    if (candidate < best) {
+                        best = candidate;
+                        choice = shift;
+                    }
+                }
+                value += best;
+                back[base + col] = static_cast<std::int8_t>(choice);
+            }
+            current[i] = value;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < count; i += blockDim.x) {
+            previous[i] = current[i];
+        }
+        prev_count = count;
+        prev_lo = low;
+        prev_hi = high;
+        parent[row] = prev_valid_row;
+        prev_valid_row = row;
+        __syncthreads();
+    }
+
+    if (prev_count <= 0 || threadIdx.x != 0) {
+        return;
+    }
+    int best_index = 0;
+    for (int i = 1; i < prev_count; ++i) {
+        if (previous[i] < previous[best_index]) {
+            best_index = i;
+        }
+    }
+    int column = prev_lo + best_index;
+    int row = prev_valid_row;
+    int guard = 0;
+    while (row >= 0 && guard < rows + 1) {
+        ++guard;
+        path[row] = static_cast<float>(column);
+        if (row == 0) {
+            break;
+        }
+        const int back_parent = parent[row];
+        if (back_parent < 0) {
+            break;
+        }
+        const int offset = column - row_lo[row];
+        if (offset < 0 || offset >= cols) {
+            break;
+        }
+        column += static_cast<int>(back[row * cols + row_lo[row] + offset]);
+        row = back_parent;
+    }
+}
+
 }  // namespace
 
 cudaTextureObject_t createImageTexture(uchar4* image, std::size_t pitch, int width, int height) {
@@ -389,5 +576,51 @@ cudaError_t launchFusedRemapBlend(const CameraBuffers* cams, int count, int out_
 }
 
 
+
+
+cudaError_t launchSeamGray(const CameraBuffers* cams, int count, int out_w, int out_h, int src_w,
+                           int src_h, int grid_div, int gw, int gh, float* gray,
+                           bool use_texture, cudaStream_t stream) noexcept {
+    if (gw <= 0 || gh <= 0 || count <= 0) {
+        return cudaSuccess;
+    }
+    const int cells = gw * gh;
+    const int block = 256;
+    const int grid = (cells + block - 1) / block;
+    if (use_texture) {
+        seamGrayKernel<true><<<grid, block, 0, stream>>>(cams, count, out_w, out_h, src_w, src_h,
+                                                         grid_div, gw, gh, gray);
+    } else {
+        seamGrayKernel<false><<<grid, block, 0, stream>>>(cams, count, out_w, out_h, src_w, src_h,
+                                                          grid_div, gw, gh, gray);
+    }
+    return cudaGetLastError();
+}
+
+cudaError_t launchSeamEnergy(const float* gray_a, const float* gray_b, int gw, int gh,
+                             float w_color, float w_grad, float inv_scale, float* energy,
+                             cudaStream_t stream) noexcept {
+    const int cells = gw * gh;
+    const int block = 256;
+    const int grid = (cells + block - 1) / block;
+    seamEnergyKernel<<<grid, block, 0, stream>>>(gray_a, gray_b, gw, gh, w_color, w_grad,
+                                                 inv_scale, energy);
+    return cudaGetLastError();
+}
+
+cudaError_t launchSeamDp(const float* energy, const std::uint8_t* band, const float* x_eq,
+                         const int* row_lo, const int* row_hi, int rows, int cols, float lambda,
+                         float kappa, int corridor, float* path, std::int8_t* back,
+                         int* parent, cudaStream_t stream) noexcept {
+    if (rows <= 0 || cols <= 0) {
+        return cudaSuccess;
+    }
+    const std::size_t shared = static_cast<std::size_t>(2) * static_cast<std::size_t>(cols) *
+                               sizeof(float);
+    const int block = cols < 128 ? 32 : 128;
+    seamDpKernel<<<1, block, shared, stream>>>(energy, band, x_eq, row_lo, row_hi, rows, cols,
+                                               lambda, kappa, corridor, path, back, parent);
+    return cudaGetLastError();
+}
 
 }  // namespace hikquad::live::gpu

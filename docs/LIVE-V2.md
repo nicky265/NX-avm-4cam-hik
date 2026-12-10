@@ -126,3 +126,10 @@ texture 不动，亚毫秒、不丢帧；不重新加载 LUT。
 
 这样就是"四路 1840 + 单套 N16 权重 + 固定曝光/增益 + 同步窗"的备选 1 行为，
 mjpeg 端口仍为 8093、fps 仍 10。若要连同步窗也回默认，把 `sync` 改回 50/500。
+
+## 逐帧求缝（dynamic_seam，默认关闭）
+
+v3 起新增 `stitch.dynamic_seam`：每 `interval_frames` 帧在 1/`grid_div` 网格上求 4 条缝，
+按 `feather_px` 硬切语义重写受影响列带，双缓冲后供融合 kernel 使用；`delay_frames=1` 可把
+表更新摊到 0 ms。关闭时与 v2 逐字节一致；失败一律 WARN + 回退静态权重。
+完整配置项、性能数据、回退与已知限制见 [DYNAMIC-SEAM.md](DYNAMIC-SEAM.md)。

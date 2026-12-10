@@ -315,6 +315,7 @@ int main(int argc, char** argv) {
             stitch_config.lut_dir = config.lut_dir;
             stitch_config.allow_invalid_weight_map = config.allow_invalid_weight_map;
             stitch_config.adaptive_feather = config.adaptive_feather;
+            stitch_config.dynamic_seam = config.dynamic_seam;
             std::string stitch_error;
             if (!engine->configure(stitch_config, &stitch_error)) {
                 throw std::runtime_error("stitch configure failed: " + stitch_error);

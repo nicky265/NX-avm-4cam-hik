@@ -1,0 +1,149 @@
+// Per-frame dynamic seam finding for the live pipeline (default: disabled).
+//
+// Online counterpart of avm_pipeline/src/seam.py + weights.py:
+//   * the DP is the exact `_solve_single` algorithm (same band inset, |dx|<=1
+//     penalty lambda, soft prior kappa, hard corridor, band-less rows, median9 +
+//     MA9 + corridor clip), ported to double precision;
+//   * weights use the offline hard-cut feather semantics: inside the band both
+//     cameras are valid and w_a = 1-t, w_b = t with
+//     t = clip((x - (x_s - N/2)) / N, 0, 1); outside the band the static
+//     (partition-of-unity) weights are kept.
+//
+// Units: the solver runs on a 1/grid_div grid. `path` columns are grid columns
+// (offline convention: x_eq is also divided by grid_div). The runtime maps a
+// grid column c back to the full-resolution seam centre x_s = c*grid_div +
+// grid_div/2 before synthesising weights.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <opencv2/core.hpp>
+
+namespace hikquad::live {
+
+/// `stitch.dynamic_seam.energy{}` in the live JSON config.
+struct DynamicSeamEnergyConfig {
+    /// Fixed combination weights (0.4/0.4/0.2 by default; the three terms are
+    /// normalised before combining, exactly like avm_pipeline/src/energy.py).
+    double w_color = 0.4;
+    double w_grad = 0.4;
+    /// Disparity term weight. The live pipeline has no calibration-time
+    /// disparity field, so Ed is zero online; the weight is kept so the config
+    /// stays compatible with the offline recipe.
+    double w_disparity = 0.2;
+    /// Gaussian width of the offline Ed term (kept for documentation/config
+    /// compatibility; unused when Ed == 0).
+    double sigma_d_px = 24.0;
+};
+
+/// `stitch.dynamic_seam{}` in the live JSON config.
+struct DynamicSeamConfig {
+    bool enabled = false;
+    /// Solve the DP on a 1/grid_div grid (4 -> 768x192 for a 3072x768 output).
+    int grid_div = 4;
+    /// Hard corridor (full-resolution px) around the equal-weight locus.
+    int corridor_px = 96;
+    /// Hard-cut feather width (full-resolution px), matching offline N.
+    int feather_px = 16;
+    /// Solve one seam set every interval_frames frames.
+    int interval_frames = 1;
+    /// 0: blend frame N with frame N's seams (solve on the critical path).
+    /// 1: blend frame N with frame N-1's seams (solve fully overlapped).
+    int delay_frames = 1;
+    /// |dx| penalty of a one-column move in the DP (offline lambda).
+    double lambda = 0.05;
+    /// Soft prior strength toward the equal-weight locus (offline kappa).
+    double kappa = 0.05;
+    /// Temporal clamp in full-resolution px: a new path may not move more than
+    /// this from the previous path. <= 0 disables the clamp.
+    double max_step_px = 4.0;
+    DynamicSeamEnergyConfig energy;
+};
+
+/// Per-seam geometry derived once from the static weights.
+struct SeamGeometry {
+    int camera_a = -1;  ///< camera left of the seam (weight 1 - t inside band)
+    int camera_b = -1;  ///< camera right of the seam (weight t inside band)
+    int grid_rows = 0;
+    int grid_cols = 0;
+    /// Equal-weight lane at grid resolution, one entry per grid row (NaN when
+    /// the row has no overlap: exactly the offline "no band" row).
+    std::vector<float> x_eq_grid;
+    /// Band mask (rows*grid_cols): both cameras geometrically valid at that
+    /// grid column's full-resolution centre.
+    std::vector<std::uint8_t> band;
+};
+
+/// Path in grid columns; NaN marks a row without a usable band.
+struct SeamPath {
+    std::vector<float> path;
+    int missing_rows = 0;
+};
+
+/// Distribution of the band rewrite (diagnostics).
+struct SeamBandStats {
+    int rows_written = 0;
+    int pixels_written = 0;
+    int pixels_skipped_invalid_map = 0;
+    int min_col = 0;
+    int max_col = -1;
+};
+
+/// Aggregate result of the post-rewrite assertions (Σw=1, w>1e-6 => map valid).
+struct SeamWeightCheck {
+    bool ok = true;
+    long long bad_sum = 0;
+    long long bad_map = 0;
+    double max_sum_error = 0.0;
+};
+
+/// Solve one seam exactly like seam.py::_solve_single (float64, median9 + MA9 +
+/// corridor clip included). `band` is rows*cols, `x_eq` is rows (NaN allowed).
+SeamPath solveSeamPathCpu(const std::vector<float>& energy,
+                          const std::vector<std::uint8_t>& band,
+                          const std::vector<float>& x_eq, int rows, int cols, int feather,
+                          double lambda, double kappa, int corridor);
+
+/// The post-DP half of _solve_single: interpolate over rows without band,
+/// median9, MA9, clip to x_eq+-corridor and to [0, cols-1]. Used on the raw
+/// path produced by the GPU DP so both backends share the exact filter.
+void filterSeamPath(const float* raw_path, int rows, int cols, const float* x_eq,
+                    int corridor, std::vector<float>* path);
+
+/// Rewrite the hard-cut feather for one camera pair, in place, in full-
+/// resolution output geometry. Only columns [x_s-N/2-4, x_s+N/2+4] are touched,
+/// and a pixel is only modified when BOTH cameras are geometrically valid there
+/// (offline `pair_valid`); everything else keeps the static weights.
+/// `path_full` is one seam centre per output row (NaN = no seam that row).
+SeamBandStats applySeamBandWeights(std::vector<cv::Mat>* weights,
+                                   const std::vector<cv::Mat>& valid_masks,
+                                   const std::vector<cv::Mat>& static_weights, int camera_a,
+                                   int camera_b, const std::vector<float>& path_full,
+                                   int feather_px);
+
+/// Assert the two contracts on the rewritten band: Σw==1 within 1e-4 and
+/// w>1e-6 => the camera's map is valid. `weights` are the live planes,
+/// `valid_masks` the map>=0 bitmaps, `static_weights` the pre-rewrite set.
+SeamWeightCheck checkSeamWeights(const std::vector<cv::Mat>& weights,
+                                 const std::vector<cv::Mat>& valid_masks,
+                                 const std::vector<cv::Mat>& static_weights, int camera_a,
+                                 int camera_b, const std::vector<float>& path_full,
+                                 int feather_px);
+
+/// Test hook: run the CUDA DP + the shared post-DP filter on a synthetic cost
+/// map. Implemented by the GPU backend; CPU-only builds link a stub that
+/// returns false. Used by tests only (never by the live pipeline).
+bool solveSeamPathGpuForTest(const std::vector<float>& energy,
+                             const std::vector<std::uint8_t>& band,
+                             const std::vector<float>& x_eq, int rows, int cols, int feather,
+                             double lambda, double kappa, int corridor, SeamPath* out,
+                             std::string* error);
+
+/// WARN-once-on-failure helper used by the engines: returns false (and logs
+/// once per process) when a dynamic-seam stage has to fall back to static.
+bool dynamicSeamWarnOnce(const std::string& message);
+
+}  // namespace hikquad::live

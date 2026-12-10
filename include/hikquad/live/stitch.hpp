@@ -16,6 +16,7 @@
 #include <opencv2/core.hpp>
 
 #include "hikquad/live/adaptive_feather.hpp"
+#include "hikquad/live/dynamic_seam.hpp"
 #include "hikquad/live/frame.hpp"
 
 namespace hikquad::live {
@@ -43,6 +44,9 @@ struct StitchConfig {
     /// weight_motion.bin (wider feather) while the rack moves. Disabled by
     /// default; when disabled the engines load exactly one weight set.
     AdaptiveFeatherConfig adaptive_feather;
+    /// stitch.dynamic_seam: per-frame seam finding. Only the GPU engine can
+    /// honour it; the CPU engine rejects enabled=true at configure() time.
+    DynamicSeamConfig dynamic_seam;
 };
 
 class StitchEngine {
@@ -69,6 +73,16 @@ struct StitchTimings {
     double blend_ms = 0.0;
     /// Adaptive-feather motion metric + hysteresis (0 when disabled).
     double motion_ms = 0.0;
+    /// Dynamic seam (0 when disabled): GPU downsample source, energy map, DP,
+    /// path smoothing/filter, host weight assembly + upload, and the frame-to-
+    /// frame wait for the previous solve (0 in synchronous mode).
+    double seam_downsample_ms = 0.0;
+    double seam_energy_ms = 0.0;
+    double seam_dp_ms = 0.0;
+    double seam_smooth_ms = 0.0;
+    double seam_weight_ms = 0.0;
+    double seam_upload_ms = 0.0;
+    double seam_wait_ms = 0.0;
     double total_ms = 0.0;
 };
 

@@ -403,6 +403,12 @@ bool CpuStitchEngine::configure(const StitchConfig& config, std::string* error) 
     impl_->cams.clear();
     impl_->converted.clear();
 
+    if (config.dynamic_seam.enabled) {
+        setError(error,
+                 "CpuStitchEngine: stitch.dynamic_seam requires stitch.backend=gpu (the CPU "
+                 "engine keeps its static weight path)");
+        return false;
+    }
     if (config.calibration_dir.empty()) {
         setError(error, "CpuStitchEngine: calibration_dir is empty");
         return false;
