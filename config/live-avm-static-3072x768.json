@@ -1,8 +1,8 @@
 {
- "_comment": "Static baked seam (dynamic_seam disabled) on top of the 20261209-1230_feather_v1 LUT, with adaptive feather, oneshot AE and nvJPEG. Use this while the per-frame seam is being re-worked: the baked seam is solved offline on full-resolution colour with the disparity term, so it does not jump and does not cut through content. Known residual: the baked seam was solved on pre-gain frames, so cam0|cam3 keeps a ~23 gray step until the seam is re-baked on gain-corrected frames.",
+ "_comment": "Static baked seam (dynamic_seam disabled) on top of the 20261209-1230_feather_v1 LUT, with adaptive feather, oneshot AE and nvJPEG. Use this while the per-frame seam is being re-worked: the baked seam is solved offline on full-resolution colour with the disparity term, so it does not jump and does not cut through content. Known residual: the baked seam was solved on pre-gain frames, so cam0|cam3 keeps a ~23 gray step until the seam is re-baked on gain-corrected frames. Calibration: 20261211-0015_seamrebake_v1 (seams re-solved with step-matched colour energy, lambda 0.2, disparity 0.15; cam0|cam3 brightness step 22.9 -> 10.4 gray, row swing 74.5 -> 34.5 px). Rollback: set calibration_dir to /home/a1/hik-4/avm_pipeline/20261209-1230_feather_v1 .",
  "source": "camera",
  "camera_count": 4,
- "calibration_dir": "/home/a1/hik-4/avm_pipeline/20261209-1230_feather_v1",
+ "calibration_dir": "/home/a1/hik-4/avm_pipeline/20261211-0015_seamrebake_v1",
  "lut_dir": "",
  "stitch": {
   "backend": "gpu",
