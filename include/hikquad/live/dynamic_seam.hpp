@@ -26,17 +26,33 @@ namespace hikquad::live {
 
 /// `stitch.dynamic_seam.energy{}` in the live JSON config.
 struct DynamicSeamEnergyConfig {
-    /// Fixed combination weights (0.4/0.4/0.2 by default; the three terms are
-    /// normalised before combining, exactly like avm_pipeline/src/energy.py).
+    /// Fixed combination weights. `w_disparity` only matters when a baked
+    /// disparity field is loaded (`disp_bin`); without one it is ignored.
     double w_color = 0.4;
     double w_grad = 0.4;
-    /// Disparity term weight. The live pipeline has no calibration-time
-    /// disparity field, so Ed is zero online; the weight is kept so the config
-    /// stays compatible with the offline recipe.
     double w_disparity = 0.2;
-    /// Gaussian width of the offline Ed term (kept for documentation/config
-    /// compatibility; unused when Ed == 0).
+    /// Gaussian width of the offline Ed term. The baked field is stored at
+    /// sigma_d_px=24; a different value rescales it on load, it does not
+    /// re-measure the scene.
     double sigma_d_px = 24.0;
+    /// Offline-calibrated fixed normalisation (`seam_energy_norm.json` from
+    /// avm_pipeline/tools/dynenergy_calib.py): per-pair p5/p95 constants for
+    /// the colour and gradient terms on the 1/grid_div grid. Empty -> legacy
+    /// per-frame scaling plus one WARN.
+    std::string norm_json;
+    /// Offline baked static disparity field (`seam_disparity.bin`, uint8 planes,
+    /// 1/grid_div grid, one plane per seam pair). Empty -> no disparity term.
+    /// This is deliberately a STATIC offline field: the dynablate ablation
+    /// measured that a per-frame match adds jitter (p95 175 -> 211 px) without
+    /// improving alignment.
+    std::string disp_bin;
+    /// False forces the legacy energy scale even when norm_json is set.
+    bool use_fixed_norm = true;
+    /// Step-matched comparison: camera a (the left one) is read this many grid
+    /// cells to the LEFT of the candidate column and camera b as many to the
+    /// right, on 5x5 (17 px) box means. 0 compares the same column (no step
+    /// matching). Offline this was the largest single win.
+    int step_shift_cells = 1;
 };
 
 /// `stitch.dynamic_seam{}` in the live JSON config.
@@ -53,13 +69,21 @@ struct DynamicSeamConfig {
     /// 0: blend frame N with frame N's seams (solve on the critical path).
     /// 1: blend frame N with frame N-1's seams (solve fully overlapped).
     int delay_frames = 1;
-    /// |dx| penalty of a one-column move in the DP (offline lambda).
-    double lambda = 0.05;
+    /// |dx| penalty of a one-column move in the DP (offline lambda). 0.2 is the
+    /// value the offline seam solver and the dynablate ablation used.
+    double lambda = 0.2;
     /// Soft prior strength toward the equal-weight locus (offline kappa).
     double kappa = 0.05;
+    /// Temporal prior: added to every cell cost as lambda_t*|col - prev_path|,
+    /// where prev_path is last frame's filtered path (the baked locus on the
+    /// first frame). 0 disables it. This is a COST, not a clamp: clamping the
+    /// path instead (the old max_step_px only) just saturated the jitter into a
+    /// constant-speed crawl.
+    double lambda_t = 0.10;
     /// Temporal clamp in full-resolution px: a new path may not move more than
-    /// this from the previous path. <= 0 disables the clamp.
-    double max_step_px = 4.0;
+    /// this from the previous path. <= 0 disables the clamp. With the temporal
+    /// prior in place a small value (8-12) is enough.
+    double max_step_px = 10.0;
     /// Row-direction smoothing: after the median9 + MA9 pass the path can still
     /// jump between adjacent band rows. Clamp |path[r]-path[r-1]| to this many
     /// grid cells (grid_div=4 -> 2 cells = 8 grid-row px = 2 px per output

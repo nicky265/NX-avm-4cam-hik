@@ -133,6 +133,22 @@ private:
         int last_col = -1;
         // Previous full-resolution path (temporal clamp), NaN where unknown.
         std::vector<float> previous_full;
+        // Offline-calibrated fixed energy constants for this pair (p5/p95 of
+        // the step-matched colour and gradient terms on the 1/grid_div grid).
+        // norm_on == 0 keeps the legacy per-frame energy scale.
+        float color_lo = 0.0F;
+        float color_hi = 255.0F;
+        float grad_lo = 0.0F;
+        float grad_hi = 128.0F;
+        int norm_on = 0;
+        // Baked static disparity plane for this pair (gw*gh floats in [0,1)),
+        // null when no calibration was loaded.
+        float* d_disp = nullptr;
+        int disparity_plane = -1;
+        // Last applied filtered path in grid columns (NaN where unknown): the
+        // temporal DP prior lambda_t*|col - d_prev[row]|. Seeded with x_eq_grid
+        // so the first frame is anchored to the baked locus.
+        float* d_prev = nullptr;
         // Last applied union band per output row (-1 = no band): restore writes
         // the static weights back over exactly these columns, and the upload
         // covers the union of this and last frame's range.
@@ -179,6 +195,10 @@ private:
 
     std::vector<Seam> seams_;
     float* d_gray_ = nullptr;  // camera_count * gw * gh
+    // Separable step-matched box pass: shared row-sum scratch (gw*gh) and one
+    // 17 px box mean per camera (camera_count * gw * gh).
+    float* d_box_rows_ = nullptr;
+    float* d_box_ = nullptr;
     std::vector<float> h_path_;  // seam_count * rows, pinned
     float* h_path_ptr_ = nullptr;
 

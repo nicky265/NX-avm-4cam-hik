@@ -119,20 +119,60 @@ cudaError_t launchSeamGray(const CameraBuffers* cams, int count, int out_w, int 
                            int src_w, int src_h, int grid_div, int gw, int gh, float* gray,
                            bool use_texture, cudaStream_t stream) noexcept;
 
-/// Colour + gradient energy for one seam pair at grid resolution. Pixels where
-/// either camera is invalid get 1e6. `inv_scale` renormalises the active energy
-/// weights so the enabled set behaves like the offline 0.4/0.4/0.2 mix.
-cudaError_t launchSeamEnergy(const float* gray_a, const float* gray_b, int gw, int gh,
-                             float w_color, float w_grad, float inv_scale, float* energy,
+/// Fixed per-seam energy inputs: the configured term weights plus the offline
+/// calibration (fixed p5/p95 normalisation constants and the step-matched box
+/// shift). `norm_on == 0` falls back to the legacy per-frame scale.
+struct SeamEnergyArgs {
+    float w_color = 0.4F;
+    float w_grad = 0.4F;
+    float w_disp = 0.0F;
+    /// 1/(w_color+w_grad+w_disp); only used by the legacy (norm_on == 0) path.
+    float inv_scale = 1.0F;
+    float color_lo = 0.0F;
+    float color_hi = 255.0F;
+    float grad_lo = 0.0F;
+    float grad_hi = 128.0F;
+    /// 1: fixed per-pair constants (offline calibrated); 0: legacy scaling.
+    int norm_on = 0;
+    /// Columns camera a is sampled left / camera b right of the candidate.
+    int step_shift = 1;
+};
+
+/// Separable 5x5 box mean of one camera's seam gray plane (radius 2 cells).
+/// `scratch` is a gw*gh float buffer reused by the two passes; `box` receives
+/// the 17 px means the step-matched colour term samples.
+cudaError_t launchSeamBox(const float* gray, int gw, int gh, float* scratch, float* box,
+                          cudaStream_t stream) noexcept;
+
+/// Colour + gradient + static-disparity energy for one seam pair at grid
+/// resolution. Pixels where either camera is invalid get 1e6. `disp` may be
+/// null (no calibration) and is expected in [0,1): the host rescales the baked
+/// field to the configured sigma_d_px once at init.
+cudaError_t launchSeamEnergy(const float* box_a, const float* box_b, const float* gray_a,
+                             const float* gray_b, const float* disp, int gw, int gh,
+                             const SeamEnergyArgs& args, float* energy,
                              cudaStream_t stream) noexcept;
 
 /// DP + backtrack for one seam (single thread per block: the serial scan is
 /// bit-identical to the CPU reference). `path` must be prefilled with NaN; rows
 /// without a usable band stay NaN. `back` is rows*cols int8, `parent`/`row_lo`/
-/// `row_hi` are rows ints.
+/// `row_hi` are rows ints. `prev_path` (grid columns, rows entries, NaN where
+/// unknown) adds the temporal prior lambda_t*|col - prev_path[row]|; pass null
+/// to disable it. On the first frame the host seeds it with the baked locus.
 cudaError_t launchSeamDp(const float* energy, const std::uint8_t* band, const float* x_eq,
                          const int* row_lo, const int* row_hi, int rows, int cols, float lambda,
-                         float kappa, int corridor, float* path, std::int8_t* back,
-                         int* parent, cudaStream_t stream) noexcept;
+                         float kappa, int corridor, const float* prev_path, float lambda_t,
+                         float* path, std::int8_t* back, int* parent,
+                         cudaStream_t stream) noexcept;
+
+/// Single-frame variant without the temporal prior (prev_path == null): the GPU
+/// test hook solves one synthetic frame and has no previous path to anchor to.
+inline cudaError_t launchSeamDp(const float* energy, const std::uint8_t* band, const float* x_eq,
+                                const int* row_lo, const int* row_hi, int rows, int cols,
+                                float lambda, float kappa, int corridor, float* path,
+                                std::int8_t* back, int* parent, cudaStream_t stream) noexcept {
+    return launchSeamDp(energy, band, x_eq, row_lo, row_hi, rows, cols, lambda, kappa, corridor,
+                        nullptr, 0.0F, path, back, parent, stream);
+}
 
 }  // namespace hikquad::live::gpu

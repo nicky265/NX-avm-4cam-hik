@@ -263,6 +263,7 @@ LiveConfig loadLiveConfig(const std::string& path) {
             ds.lambda = numberOr(dynamic, "lambda", ds.lambda);
             ds.kappa = numberOr(dynamic, "kappa", ds.kappa);
             ds.max_step_px = numberOr(dynamic, "max_step_px", ds.max_step_px);
+            ds.lambda_t = numberOr(dynamic, "lambda_t", ds.lambda_t);
             ds.row_smooth_cells = intOr(dynamic, "row_smooth_cells", ds.row_smooth_cells);
             ds.sum_check = boolOr(dynamic, "sum_check", ds.sum_check);
             ds.normalize_guard = boolOr(dynamic, "normalize_guard", ds.normalize_guard);
@@ -273,6 +274,12 @@ LiveConfig loadLiveConfig(const std::string& path) {
                 ds.energy.w_disparity =
                     numberOr(energy, "w_disparity", ds.energy.w_disparity);
                 ds.energy.sigma_d_px = numberOr(energy, "sigma_d_px", ds.energy.sigma_d_px);
+                ds.energy.norm_json = stringOr(energy, "norm_json", ds.energy.norm_json);
+                ds.energy.disp_bin = stringOr(energy, "disp_bin", ds.energy.disp_bin);
+                ds.energy.use_fixed_norm =
+                    boolOr(energy, "use_fixed_norm", ds.energy.use_fixed_norm);
+                ds.energy.step_shift_cells =
+                    intOr(energy, "step_shift_cells", ds.energy.step_shift_cells);
             }
         }
         // AE's absolute motion gate and the legacy feather threshold mean the
@@ -431,6 +438,10 @@ LiveConfig loadLiveConfig(const std::string& path) {
                 "stitch.dynamic_seam.kappa must be >= 0");
         require(std::isfinite(ds.max_step_px),
                 "stitch.dynamic_seam.max_step_px must be finite");
+        require(std::isfinite(ds.lambda_t) && ds.lambda_t >= 0.0,
+                "stitch.dynamic_seam.lambda_t must be >= 0");
+        require(ds.energy.step_shift_cells >= 0 && ds.energy.step_shift_cells <= 4,
+                "stitch.dynamic_seam.energy.step_shift_cells must be 0..4");
         require(ds.row_smooth_cells >= 0 && ds.row_smooth_cells <= 64,
                 "stitch.dynamic_seam.row_smooth_cells must be 0..64");
         if (ds.normalize_guard) {

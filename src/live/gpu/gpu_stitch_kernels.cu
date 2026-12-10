@@ -333,9 +333,66 @@ __global__ void seamGrayKernel(const CameraBuffers* __restrict__ cams, int count
     }
 }
 
-__global__ void seamEnergyKernel(const float* __restrict__ gray_a,
-                                 const float* __restrict__ gray_b, int gw, int gh, float w_color,
-                                 float w_grad, float inv_scale, float* __restrict__ energy) {
+// Horizontal 5-tap sum (radius 2 grid cells = 17 px at grid_div 4) of one
+// camera's seam gray plane. The step-matched colour term needs a 5x5 box mean
+// at two shifted columns; doing it separably costs two coalesced passes per
+// camera instead of a 25-tap gather per energy cell. Border cells clamp, which
+// matches the offline cv2.boxFilter(BORDER_REPLICATE) reference.
+__global__ void seamBoxRowKernel(const float* __restrict__ gray, int gw, int gh,
+                                 float* __restrict__ rows) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= gw * gh) {
+        return;
+    }
+    const int gy = idx / gw;
+    const int gx = idx - gy * gw;
+    float sum = 0.0F;
+#pragma unroll
+    for (int dx = -2; dx <= 2; ++dx) {
+        sum += grayAt(gray, gw, gh, gx + dx, gy);
+    }
+    rows[idx] = sum * (1.0F / 5.0F);
+}
+
+__global__ void seamBoxColKernel(const float* __restrict__ rows, int gw, int gh,
+                                 float* __restrict__ box) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= gw * gh) {
+        return;
+    }
+    const int gy = idx / gw;
+    const int gx = idx - gy * gw;
+    float sum = 0.0F;
+#pragma unroll
+    for (int dy = -2; dy <= 2; ++dy) {
+        sum += grayAt(rows, gw, gh, gx, gy + dy);
+    }
+    box[idx] = sum * (1.0F / 5.0F);
+}
+
+// Colour + gradient + static-disparity energy for one seam pair at grid
+// resolution (idx = 1e6 where a camera has no support). Mirrors the offline
+// avm_pipeline/src/seam.py cost as validated by the dynablate ablation:
+//   * colour: step-matched boxes -- camera `a` (the left one) is sampled
+//     `step_shift` cells to the LEFT of the candidate column and camera `b`
+//     `step_shift` cells to the RIGHT, so the comparison cancels the ~4 px
+//     surface offset instead of charging the DP for it (largest single win:
+//     path deviation 18.8 -> 4.0 px in the ablation);
+//   * gradient: central difference of the ORIGINAL gray planes, unchanged;
+//   * disparity: the offline baked static field (`disp`, already in [0,1) after
+//     the host-side sigma rescale). Never a per-frame match: the ablation
+//     showed a live disparity term adds jitter (175 -> 211 px p95);
+//   * normalisation: `norm_on` uses fixed per-pair p5/p95 constants from
+//     seam_energy_norm.json instead of a per-frame percentile, so the cost
+//     landscape does not shift between frames (tearing 12 -> 7 DN offline).
+__global__ void seamEnergyKernel(const float* __restrict__ box_a,
+                                 const float* __restrict__ box_b,
+                                 const float* __restrict__ gray_a,
+                                 const float* __restrict__ gray_b,
+                                 const float* __restrict__ disp, int gw, int gh, float w_color,
+                                 float w_grad, float w_disp, float inv_scale, float color_lo,
+                                 float color_hi, float grad_lo, float grad_hi, int norm_on,
+                                 int step_shift, float* __restrict__ energy) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= gw * gh) {
         return;
@@ -348,15 +405,29 @@ __global__ void seamEnergyKernel(const float* __restrict__ gray_a,
         energy[idx] = 1.0e6F;
         return;
     }
-    const float color = fabsf(a - b) * (1.0F / 255.0F);
+    const float color = fabsf(grayAt(box_a, gw, gh, gx - step_shift, gy) -
+                              grayAt(box_b, gw, gh, gx + step_shift, gy));
     const float ax = (grayAt(gray_a, gw, gh, gx + 1, gy) - grayAt(gray_a, gw, gh, gx - 1, gy)) * 0.5F;
     const float ay = (grayAt(gray_a, gw, gh, gx, gy + 1) - grayAt(gray_a, gw, gh, gx, gy - 1)) * 0.5F;
     const float bx = (grayAt(gray_b, gw, gh, gx + 1, gy) - grayAt(gray_b, gw, gh, gx - 1, gy)) * 0.5F;
     const float by = (grayAt(gray_b, gw, gh, gx, gy + 1) - grayAt(gray_b, gw, gh, gx, gy - 1)) * 0.5F;
     const float ex = ax - bx;
     const float ey = ay - by;
-    const float grad = sqrtf(ex * ex + ey * ey) * (1.0F / 128.0F);
-    energy[idx] = (w_color * color + w_grad * grad) * inv_scale;
+    const float grad = sqrtf(ex * ex + ey * ey);
+    float value = 0.0F;
+    if (norm_on != 0) {
+        const float color_span = fmaxf(color_hi - color_lo, 1.0e-3F);
+        const float grad_span = fmaxf(grad_hi - grad_lo, 1.0e-3F);
+        const float color_unit = fminf(fmaxf((color - color_lo) / color_span, 0.0F), 1.0F);
+        const float grad_unit = fminf(fmaxf((grad - grad_lo) / grad_span, 0.0F), 1.0F);
+        value = w_color * color_unit + w_grad * grad_unit;
+        if (disp != nullptr) {
+            value += w_disp * disp[idx];
+        }
+    } else {
+        value = (w_color * color * (1.0F / 255.0F) + w_grad * grad * (1.0F / 128.0F)) * inv_scale;
+    }
+    energy[idx] = value;
 }
 
 // One thread per block: the DP scan is inherently serial per row, and a single
@@ -372,7 +443,8 @@ __global__ void seamDpKernel(const float* __restrict__ energy,
                              const float* __restrict__ x_eq,
                              const int* __restrict__ row_lo,
                              const int* __restrict__ row_hi, int rows, int cols, float lambda,
-                             float kappa, int corridor, float* __restrict__ path,
+                             float kappa, int corridor, const float* __restrict__ prev_path,
+                             float lambda_t, float* __restrict__ path,
                              std::int8_t* __restrict__ back, int* __restrict__ parent) {
     extern __shared__ float sh[];
     float* previous = sh;         // costs of the previous row with a band
@@ -393,12 +465,22 @@ __global__ void seamDpKernel(const float* __restrict__ energy,
         const int count = high - low + 1;
         const float center = x_eq[row];
         const bool finite_center = isfinite(center);
+        // Temporal prior: staying on last frame's filtered path is free, moving
+        // one column costs lambda_t. Without it the DP re-picks the global
+        // optimum from the noise every frame and the path jitters (offline
+        // p95 174 px); clamping instead of penalising just saturated that
+        // jitter into a constant-speed crawl, which is why this is a cost term.
+        const float previous_path = (prev_path != nullptr) ? prev_path[row] : NAN;
+        const bool has_previous = isfinite(previous_path);
         __syncthreads();
         for (int i = threadIdx.x; i < count; i += blockDim.x) {
             const int col = low + i;
             float value = energy[base + col];
             if (band[base + col] == 0 || !isfinite(value)) {
                 value = big;
+            }
+            if (lambda_t > 0.0F && has_previous) {
+                value += lambda_t * fabsf(static_cast<float>(col) - previous_path);
             }
             if (prev_count == 0) {
                 back[base + col] = 0;
@@ -601,21 +683,41 @@ cudaError_t launchSeamGray(const CameraBuffers* cams, int count, int out_w, int 
     return cudaGetLastError();
 }
 
-cudaError_t launchSeamEnergy(const float* gray_a, const float* gray_b, int gw, int gh,
-                             float w_color, float w_grad, float inv_scale, float* energy,
+cudaError_t launchSeamBox(const float* gray, int gw, int gh, float* scratch, float* box,
+                          cudaStream_t stream) noexcept {
+    const int cells = gw * gh;
+    if (cells <= 0) {
+        return cudaSuccess;
+    }
+    const int block = 256;
+    const int grid = (cells + block - 1) / block;
+    seamBoxRowKernel<<<grid, block, 0, stream>>>(gray, gw, gh, scratch);
+    if (const cudaError_t status = cudaGetLastError(); status != cudaSuccess) {
+        return status;
+    }
+    seamBoxColKernel<<<grid, block, 0, stream>>>(scratch, gw, gh, box);
+    return cudaGetLastError();
+}
+
+cudaError_t launchSeamEnergy(const float* box_a, const float* box_b, const float* gray_a,
+                             const float* gray_b, const float* disp, int gw, int gh,
+                             const SeamEnergyArgs& args, float* energy,
                              cudaStream_t stream) noexcept {
     const int cells = gw * gh;
     const int block = 256;
     const int grid = (cells + block - 1) / block;
-    seamEnergyKernel<<<grid, block, 0, stream>>>(gray_a, gray_b, gw, gh, w_color, w_grad,
-                                                 inv_scale, energy);
+    seamEnergyKernel<<<grid, block, 0, stream>>>(
+        box_a, box_b, gray_a, gray_b, disp, gw, gh, args.w_color, args.w_grad, args.w_disp,
+        args.inv_scale, args.color_lo, args.color_hi, args.grad_lo, args.grad_hi,
+        args.norm_on != 0 ? 1 : 0, args.step_shift, energy);
     return cudaGetLastError();
 }
 
 cudaError_t launchSeamDp(const float* energy, const std::uint8_t* band, const float* x_eq,
                          const int* row_lo, const int* row_hi, int rows, int cols, float lambda,
-                         float kappa, int corridor, float* path, std::int8_t* back,
-                         int* parent, cudaStream_t stream) noexcept {
+                         float kappa, int corridor, const float* prev_path, float lambda_t,
+                         float* path, std::int8_t* back, int* parent,
+                         cudaStream_t stream) noexcept {
     if (rows <= 0 || cols <= 0) {
         return cudaSuccess;
     }
@@ -623,7 +725,8 @@ cudaError_t launchSeamDp(const float* energy, const std::uint8_t* band, const fl
                                sizeof(float);
     const int block = cols < 128 ? 32 : 128;
     seamDpKernel<<<1, block, shared, stream>>>(energy, band, x_eq, row_lo, row_hi, rows, cols,
-                                               lambda, kappa, corridor, path, back, parent);
+                                               lambda, kappa, corridor, prev_path, lambda_t, path,
+                                               back, parent);
     return cudaGetLastError();
 }
 

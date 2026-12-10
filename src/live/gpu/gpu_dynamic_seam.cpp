@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include <opencv2/core/persistence.hpp>
+
 #include "hikquad/live/dynamic_seam.hpp"
 
 namespace hikquad::live::gpu {
@@ -36,6 +38,13 @@ bool cudaOk(cudaError_t status, const char* what, bool warn) {
     }
     (void)cudaGetLastError();
     return false;
+}
+
+/// Calibration problems must never be silent: the shared warn-once channel is
+/// already spent by the adaptive_feather notice in most live runs, so the
+/// fixed-norm / disparity fallbacks print on every start.
+void warnCalibration(const std::string& message) {
+    std::fprintf(stderr, "WARN dynamic_seam: %s\n", message.c_str());
 }
 
 /// Offline SEAM_PAIRS order: the pair list is only used to enumerate which two
@@ -65,6 +74,140 @@ std::vector<cv::Mat> makeValidMasks(const std::vector<cv::Mat>& weights, int cou
         masks[static_cast<std::size_t>(camera)] = std::move(mask);
     }
     return masks;
+}
+
+/// Fixed per-pair energy constants read from `seam_energy_norm.json`
+/// (avm_pipeline/tools/dynenergy_calib.py). The pair order in the file is the
+/// offline SEAM_PAIRS order; lookups match the unordered camera pair so the
+/// runtime's left/right orientation swap cannot mix planes up.
+struct SeamEnergyCalib {
+    int a = -1;
+    int b = -1;
+    float color_lo = 0.0F;
+    float color_hi = 255.0F;
+    float grad_lo = 0.0F;
+    float grad_hi = 128.0F;
+};
+
+bool parsePair(const std::string& text, int* a, int* b) {
+    int first = -1;
+    int second = -1;
+    if (std::sscanf(text.c_str(), "%d-%d", &first, &second) != 2) {
+        return false;
+    }
+    *a = first;
+    *b = second;
+    return true;
+}
+
+bool loadEnergyNorm(const std::string& path, int grid_div, int gw, int gh,
+                    std::vector<SeamEnergyCalib>* calib) {
+    cv::FileStorage fs(path, cv::FileStorage::READ);
+    if (!fs.isOpened()) {
+        warnCalibration("energy.norm_json cannot be opened: " + path);
+        return false;
+    }
+    const int file_div = static_cast<int>(fs["grid"]["grid_div"]);
+    const int file_gw = static_cast<int>(fs["grid"]["gw"]);
+    const int file_gh = static_cast<int>(fs["grid"]["gh"]);
+    if (file_div != grid_div || file_gw != gw || file_gh != gh) {
+        warnCalibration("energy.norm_json grid " + std::to_string(file_div) + "x" +
+                                  std::to_string(file_gw) + "x" + std::to_string(file_gh) +
+                                  " does not match this run (" + std::to_string(grid_div) + "x" +
+                                  std::to_string(gw) + "x" + std::to_string(gh) + ")");
+        return false;
+    }
+    std::vector<float> color_lo;
+    std::vector<float> color_hi;
+    std::vector<float> grad_lo;
+    std::vector<float> grad_hi;
+    fs["color"]["lo"] >> color_lo;
+    fs["color"]["hi"] >> color_hi;
+    fs["grad"]["lo"] >> grad_lo;
+    fs["grad"]["hi"] >> grad_hi;
+    const cv::FileNode pairs = fs["pairs"];
+    if (!pairs.isSeq() || color_lo.size() != pairs.size() || color_hi.size() != pairs.size() ||
+        grad_lo.size() != pairs.size() || grad_hi.size() != pairs.size()) {
+        warnCalibration("energy.norm_json is malformed (pairs/constant count mismatch)");
+        return false;
+    }
+    calib->clear();
+    std::size_t index = 0;
+    for (auto it = pairs.begin(); it != pairs.end(); ++it, ++index) {
+        SeamEnergyCalib entry;
+        if (!parsePair((*it).string(), &entry.a, &entry.b)) {
+            warnCalibration("energy.norm_json has an unparsable pair name");
+            calib->clear();
+            return false;
+        }
+        entry.color_lo = color_lo[index];
+        entry.color_hi = color_hi[index];
+        entry.grad_lo = grad_lo[index];
+        entry.grad_hi = grad_hi[index];
+        if (!std::isfinite(entry.color_lo) || !std::isfinite(entry.color_hi) ||
+            !std::isfinite(entry.grad_lo) || !std::isfinite(entry.grad_hi) ||
+            entry.color_hi <= entry.color_lo || entry.grad_hi <= entry.grad_lo) {
+            warnCalibration("energy.norm_json has a degenerate normalisation range");
+            calib->clear();
+            return false;
+        }
+        calib->push_back(entry);
+    }
+    return !calib->empty();
+}
+
+/// Baked static disparity planes (`seam_disparity.bin`): 5x int32 header
+/// (magic "SDSP", version, gw, gh, planes) + 2x float32 (sigma_d_px, threshold)
+/// + `planes` uint8 planes of gw*gh values equal to round(Ed*255). The field is
+/// rescaled from the baked sigma to the configured one here, once, so the
+/// kernel only reads a float in [0,1).
+bool loadDisparity(const std::string& path, int gw, int gh, int planes, float sigma_target,
+                   std::vector<std::vector<float>>* out) {
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+        warnCalibration("energy.disp_bin cannot be opened: " + path);
+        return false;
+    }
+    std::int32_t header[5] = {};
+    float tail[2] = {};
+    const bool header_ok = std::fread(header, sizeof(header), 1, file) == 1;
+    const bool tail_ok = std::fread(tail, sizeof(tail), 1, file) == 1;
+    if (!header_ok || !tail_ok || std::memcmp(&header[0], "SDSP", 4) != 0 || header[1] != 1 ||
+        header[2] != gw || header[3] != gh || header[4] != planes) {
+        warnCalibration("energy.disp_bin header does not match this run");
+        (void)std::fclose(file);
+        return false;
+    }
+    const float baked_sigma = tail[0];
+    float gain = 1.0F;
+    if (sigma_target > 0.0F && baked_sigma > 0.0F && std::fabs(sigma_target - baked_sigma) > 1.0e-6F) {
+        gain = (baked_sigma / sigma_target) * (baked_sigma / sigma_target);
+    }
+    const std::size_t cells = static_cast<std::size_t>(gw) * static_cast<std::size_t>(gh);
+    std::vector<std::uint8_t> raw(cells);
+    out->assign(static_cast<std::size_t>(planes), std::vector<float>(cells, 0.0F));
+    for (int plane = 0; plane < planes; ++plane) {
+        if (std::fread(raw.data(), 1, cells, file) != cells) {
+            warnCalibration("energy.disp_bin is truncated");
+            (void)std::fclose(file);
+            out->clear();
+            return false;
+        }
+        std::vector<float>& dst = (*out)[static_cast<std::size_t>(plane)];
+        for (std::size_t i = 0; i < cells; ++i) {
+            float ed = static_cast<float>(raw[i]) * (1.0F / 255.0F);
+            if (gain != 1.0F) {
+                ed = 1.0F - std::pow(1.0F - ed, gain);
+            }
+            dst[i] = ed;
+        }
+    }
+    (void)std::fclose(file);
+    std::fprintf(stderr,
+                 "INFO dynamic_seam: static disparity field loaded planes=%d sigma_baked=%.1f "
+                 "sigma_used=%.1f\n",
+                 planes, static_cast<double>(baked_sigma), static_cast<double>(sigma_target));
+    return true;
 }
 
 }  // namespace
@@ -131,6 +274,37 @@ bool DynamicSeamRuntime::init(const Params& params) {
     }
     corridor_px_ = std::max(1, cfg_.corridor_px);
     corridor_cells_ = std::max(1, seamPxToCells(corridor_px_, grid_div_, false));
+
+    // ---- offline energy calibration ----------------------------------------
+    // Both files come from avm_pipeline/tools/dynenergy_calib.py and are fixed
+    // for the run: the p5/p95 normalisation constants replace the per-frame
+    // percentile (which made the cost landscape breathe from frame to frame)
+    // and the disparity planes are the baked STATIC field, never a live match
+    // (a live term measurably increased jitter without improving alignment).
+    std::vector<SeamEnergyCalib> energy_calib;
+    std::vector<std::vector<float>> disparity_planes;
+    bool norm_loaded = false;
+    bool disparity_loaded = false;
+    if (cfg_.energy.use_fixed_norm) {
+        if (cfg_.energy.norm_json.empty()) {
+            (void)dynamicSeamWarnOnce(
+                "stitch.dynamic_seam.energy.norm_json is not set: using the legacy per-frame "
+                "energy scale (set it to <run>/seam_energy_norm.json)");
+        } else {
+            norm_loaded =
+                loadEnergyNorm(cfg_.energy.norm_json, grid_div_, gw_, gh_, &energy_calib);
+            if (norm_loaded) {
+                std::fprintf(stderr,
+                             "INFO dynamic_seam: fixed energy norm loaded pairs=%zu from %s\n",
+                             energy_calib.size(), cfg_.energy.norm_json.c_str());
+            }
+        }
+    }
+    if (!cfg_.energy.disp_bin.empty()) {
+        disparity_loaded = loadDisparity(cfg_.energy.disp_bin, gw_, gh_, seam_count_,
+                                         static_cast<float>(cfg_.energy.sigma_d_px),
+                                         &disparity_planes);
+    }
 
     // ---- geometry: equal-weight locus and geometric support ----------------
     // The corridor is defined by the intersection of the two cameras' map
@@ -214,6 +388,40 @@ bool DynamicSeamRuntime::init(const Params& params) {
                 std::swap(seam.camera_a, seam.camera_b);
             }
             break;
+        }
+        // Fixed per-pair energy constants (matched on the unordered camera
+        // pair, so the orientation swap above cannot pick the wrong entry).
+        seam.norm_on = 0;
+        if (norm_loaded) {
+            for (const SeamEnergyCalib& entry : energy_calib) {
+                const bool same = (entry.a == seam.camera_a && entry.b == seam.camera_b) ||
+                                  (entry.a == seam.camera_b && entry.b == seam.camera_a);
+                if (same) {
+                    seam.color_lo = entry.color_lo;
+                    seam.color_hi = entry.color_hi;
+                    seam.grad_lo = entry.grad_lo;
+                    seam.grad_hi = entry.grad_hi;
+                    seam.norm_on = 1;
+                    break;
+                }
+            }
+            if (seam.norm_on == 0) {
+                warnCalibration("energy.norm_json has no constants for seam " +
+                                          std::to_string(seam.camera_a) + "|" +
+                                          std::to_string(seam.camera_b) +
+                                          " -- falling back to the legacy scale");
+            }
+        }
+        seam.disparity_plane = -1;
+        if (disparity_loaded) {
+            for (int plane = 0; plane < seam_count_; ++plane) {
+                const auto& pair = pairs[static_cast<std::size_t>(plane)];
+                if ((pair.first == seam.camera_a && pair.second == seam.camera_b) ||
+                    (pair.first == seam.camera_b && pair.second == seam.camera_a)) {
+                    seam.disparity_plane = plane;
+                    break;
+                }
+            }
         }
         seam.previous_full.assign(static_cast<std::size_t>(out_h_), kNaN);
         seam.applied_lo.assign(static_cast<std::size_t>(out_h_), -1);
@@ -350,6 +558,14 @@ bool DynamicSeamRuntime::init(const Params& params) {
         releaseDevice();
         return false;
     }
+    if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&d_box_rows_), sizeof(float) * cells),
+                "cudaMalloc(seam box rows)", true) ||
+        !cudaOk(cudaMalloc(reinterpret_cast<void**>(&d_box_),
+                           sizeof(float) * cells * static_cast<std::size_t>(camera_count_)),
+                "cudaMalloc(seam box)", true)) {
+        releaseDevice();
+        return false;
+    }
     for (Seam& seam : seams_) {
         if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_energy),
                                sizeof(float) * cells),
@@ -375,6 +591,34 @@ bool DynamicSeamRuntime::init(const Params& params) {
             !cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_row_hi),
                                sizeof(int) * static_cast<std::size_t>(rows_)),
                     "cudaMalloc(seam row_hi)", true)) {
+            releaseDevice();
+            return false;
+        }
+        // Baked static disparity plane for this pair (null when no calibration
+        // is loaded: the energy kernel then skips the term).
+        if (seam.disparity_plane >= 0 &&
+            seam.disparity_plane < static_cast<int>(disparity_planes.size())) {
+            if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_disp),
+                                   sizeof(float) * cells),
+                        "cudaMalloc(seam disparity)", true) ||
+                !cudaOk(cudaMemcpy(seam.d_disp,
+                                   disparity_planes[static_cast<std::size_t>(seam.disparity_plane)]
+                                       .data(),
+                                   sizeof(float) * cells, cudaMemcpyHostToDevice),
+                        "cudaMemcpy(seam disparity)", true)) {
+                releaseDevice();
+                return false;
+            }
+        }
+        // Temporal prior reference: seeded with the baked locus, rewritten with
+        // the filtered path of every applied frame.
+        if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_prev),
+                               sizeof(float) * static_cast<std::size_t>(rows_)),
+                    "cudaMalloc(seam previous path)", true) ||
+            !cudaOk(cudaMemcpy(seam.d_prev, seam.x_eq_grid.data(),
+                               sizeof(float) * static_cast<std::size_t>(rows_),
+                               cudaMemcpyHostToDevice),
+                    "cudaMemcpy(seam previous path)", true)) {
             releaseDevice();
             return false;
         }
@@ -590,6 +834,12 @@ void DynamicSeamRuntime::releaseDevice() {
         if (seam.d_row_hi != nullptr) {
             (void)cudaFree(seam.d_row_hi);
         }
+        if (seam.d_disp != nullptr) {
+            (void)cudaFree(seam.d_disp);
+        }
+        if (seam.d_prev != nullptr) {
+            (void)cudaFree(seam.d_prev);
+        }
         seam.d_energy = nullptr;
         seam.d_band = nullptr;
         seam.d_x_eq = nullptr;
@@ -598,6 +848,16 @@ void DynamicSeamRuntime::releaseDevice() {
         seam.d_parent = nullptr;
         seam.d_row_lo = nullptr;
         seam.d_row_hi = nullptr;
+        seam.d_disp = nullptr;
+        seam.d_prev = nullptr;
+    }
+    if (d_box_ != nullptr) {
+        (void)cudaFree(d_box_);
+        d_box_ = nullptr;
+    }
+    if (d_box_rows_ != nullptr) {
+        (void)cudaFree(d_box_rows_);
+        d_box_rows_ = nullptr;
     }
     if (h_path_ptr_ != nullptr) {
         (void)cudaFreeHost(h_path_ptr_);
@@ -703,6 +963,19 @@ void DynamicSeamRuntime::afterImages(int frame_index, cudaStream_t compute,
         (void)fail("seam downsample kernel failed", compute);
         return;
     }
+    // Sepaable 5x5 (17 px) box means per camera: the step-matched colour term
+    // samples a box `step_shift_cells` left of the candidate column for camera
+    // a and as many right of it for camera b.
+    for (int camera = 0; camera < camera_count_; ++camera) {
+        const float* gray_camera = d_gray_ + static_cast<std::size_t>(camera) * cells;
+        if (!cudaOk(launchSeamBox(gray_camera, gw_, gh_, d_box_rows_,
+                                  d_box_ + static_cast<std::size_t>(camera) * cells,
+                                  seam_stream_),
+                    "seam box kernel", true)) {
+            (void)fail("seam box kernel failed", compute);
+            return;
+        }
+    }
     (void)cudaEventRecord(ev_stage_[1], seam_stream_);
 
     double weight_sum = cfg_.energy.w_color + cfg_.energy.w_grad + cfg_.energy.w_disparity;
@@ -714,9 +987,20 @@ void DynamicSeamRuntime::afterImages(int frame_index, cudaStream_t compute,
         Seam& seam = seams_[static_cast<std::size_t>(k)];
         const float* gray_a = d_gray_ + static_cast<std::size_t>(seam.camera_a) * cells;
         const float* gray_b = d_gray_ + static_cast<std::size_t>(seam.camera_b) * cells;
-        if (!cudaOk(launchSeamEnergy(gray_a, gray_b, gw_, gh_,
-                                     static_cast<float>(cfg_.energy.w_color),
-                                     static_cast<float>(cfg_.energy.w_grad), inv_scale,
+        const float* box_a = d_box_ + static_cast<std::size_t>(seam.camera_a) * cells;
+        const float* box_b = d_box_ + static_cast<std::size_t>(seam.camera_b) * cells;
+        SeamEnergyArgs args;
+        args.w_color = static_cast<float>(cfg_.energy.w_color);
+        args.w_grad = static_cast<float>(cfg_.energy.w_grad);
+        args.w_disp = static_cast<float>(cfg_.energy.w_disparity);
+        args.inv_scale = inv_scale;
+        args.color_lo = seam.color_lo;
+        args.color_hi = seam.color_hi;
+        args.grad_lo = seam.grad_lo;
+        args.grad_hi = seam.grad_hi;
+        args.norm_on = seam.norm_on;
+        args.step_shift = cfg_.energy.step_shift_cells;
+        if (!cudaOk(launchSeamEnergy(box_a, box_b, gray_a, gray_b, seam.d_disp, gw_, gh_, args,
                                      seam.d_energy, seam_stream_),
                     "seam energy kernel", true)) {
             (void)fail("seam energy kernel failed", compute);
@@ -736,8 +1020,9 @@ void DynamicSeamRuntime::afterImages(int frame_index, cudaStream_t compute,
         }
         if (!cudaOk(launchSeamDp(seam.d_energy, seam.d_band, seam.d_x_eq, seam.d_row_lo,
                                  seam.d_row_hi, rows_, cols_, static_cast<float>(cfg_.lambda),
-                                 static_cast<float>(cfg_.kappa), corridor_cells_, seam.d_path,
-                                 seam.d_back, seam.d_parent, seam_stream_),
+                                 static_cast<float>(cfg_.kappa), corridor_cells_, seam.d_prev,
+                                 static_cast<float>(cfg_.lambda_t), seam.d_path, seam.d_back,
+                                 seam.d_parent, seam_stream_),
                     "seam DP kernel", true)) {
             (void)fail("seam DP kernel failed", compute);
             return;
@@ -859,6 +1144,15 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
         (void)static_cast<int>(finite);
         seam.filtered = std::move(filtered);
         filtered_[static_cast<std::size_t>(k)] = seam.filtered;
+        // Publish this frame's filtered grid path as the next frame's temporal
+        // prior. Same stream as the DP, so the next solve (enqueued later on
+        // seam_stream_) cannot read it early. Missing rows stay NaN and are
+        // skipped by the kernel.
+        if (seam.d_prev != nullptr) {
+            (void)cudaMemcpyAsync(seam.d_prev, seam.filtered.path.data(),
+                                  sizeof(float) * static_cast<std::size_t>(rows_),
+                                  cudaMemcpyHostToDevice, seam_stream_);
+        }
     }
     timers_.smooth_ms = msSince(smooth_begin);
 
