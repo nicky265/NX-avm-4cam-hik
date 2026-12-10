@@ -1,0 +1,115 @@
+{
+  "_comment": "Live AVM 3072x768 \"dynamic v2\": the merged live default candidate. Three capabilities on top of the 20261204-2200_alt1n16_v1 baseline: (1) adaptive feather -- stitch.adaptive_feather{enabled,motion_threshold_rel,noise_floor_k,hysteresis_frames,alt_weight_file} compares the brightness-normalized frame difference d_norm = mean|I_t-I_{t-1}| / max(mean(I_t),mean(I_{t-1}),1) on the existing 1/8-size gray path against max(motion_threshold_rel, noise_floor_k * slow 10th-percentile rest baseline), switches from the N=16 rest weights (camera_k/weight.bin) to the N=32 motion weights (camera_k/weight_motion.bin) after 3 above-threshold frames, and returns after 3 frames below 0.6x the trigger threshold; a positive legacy motion_threshold keeps the old absolute 8-bit gray path. enabled=false restores the single-set N=16 behaviour. (2) global master/slave software AE -- auto_exposure.mode=oneshot converges once at startup, then freezes exposure/gain for all four cameras (no per-camera drift, seam brightness steps stay put); enabled=false keeps camera.exposure_us/gain_db verbatim. (3) configurable sync window -- sync{max_skew_ms,max_age_ms}; the stats watchdog thresholds derive from camera.fps (0.9x / 0.85x) and sync.max_skew_ms with 18/18/20 as the no-config fallback. Calibration run: 20261209-1230_feather_v1 (has both weight.bin and weight_motion.bin). Alternate/baseline run for rollback: 20261204-2200_alt1n16_v1 (only weight.bin; set both enabled flags false). Target luma 90 is unreachable in the dim 2026-12-10 room at the 25 ms / 23.5 dB ceiling; oneshot locks at that ceiling by design. mjpeg 8093 (8080/8090 belong to the user). See docs/LIVE-V2.md.",
+  "source": "camera",
+  "camera_count": 4,
+  "calibration_dir": "/home/a1/hik-4/avm_pipeline/20261209-1230_feather_v1",
+  "lut_dir": "",
+  "stitch": {
+    "backend": "gpu",
+    "out_width": 3072,
+    "out_height": 768,
+    "allow_invalid_weight_map": false,
+    "adaptive_feather": {
+      "enabled": true,
+      "motion_threshold_rel": 0.035,
+      "noise_floor_k": 3.0,
+      "hysteresis_frames": 3,
+      "alt_weight_file": "weight_motion.bin"
+    }
+  },
+  "camera": {
+    "count": 4,
+    "serials": [
+      "DB3391027",
+      "DB3391030",
+      "DB3391045",
+      "DB3391073"
+    ],
+    "width": 1840,
+    "height": 1840,
+    "fps": 10.0,
+    "device_tick_hz": 1000000000.0,
+    "pixel_format": "BayerRG8",
+    "adc_bits": "Bits_12",
+    "exposure_us": 15000.0,
+    "gain_db": 15.0,
+    "software_trigger": false,
+    "device_order": "usb_port",
+    "image_node_num": 8,
+    "usb_transfer_ways": 8,
+    "usb_transfer_size": 1048576,
+    "grab_timeout_ms": 3000,
+    "grab_strategy": "OldestFirst",
+    "offset_x": 616,
+    "offset_y": 104
+  },
+  "replay": {
+    "dir": "/home/a1/hik-4/avm_pipeline/20261209-1230_feather_v1/replay_1840",
+    "mode": "auto",
+    "loop": true,
+    "realtime": true,
+    "fps": 10.0,
+    "device_tick_hz": 1000000000.0
+  },
+  "gpu": {
+    "enabled": true,
+    "device_id": 0,
+    "use_pinned_host": true,
+    "streams": 1
+  },
+  "display": {
+    "backend": "mjpeg",
+    "out_path": "output/stitch-avm-v2/panorama.png",
+    "jpeg_quality": 82,
+    "port": 8093,
+    "bitrate_bps": 6000000
+  },
+  "stats": {
+    "enabled": true,
+    "window": 300,
+    "csv_path": "",
+    "status_port": 0
+  },
+  "sync": {
+    "max_skew_ms": 150.0,
+    "max_age_ms": 900.0
+  },
+  "auto_exposure": {
+    "enabled": true,
+    "mode": "oneshot",
+    "master_index": 0,
+    "target_luma": 90.0,
+    "exposure_min_us": 2000.0,
+    "exposure_max_us": 25000.0,
+    "gain_min_db": 0.0,
+    "gain_max_db": 23.5,
+    "update_interval_ms": 1500,
+    "kp": 0.35,
+    "ki": 0.05,
+    "saturation_limit": 0.09,
+    "max_step_ev": 0.5,
+    "sleep_band": 0.05,
+    "wake_band": 0.15,
+    "sleep_updates": 3,
+    "downsample": 8,
+    "per_camera_offset_db": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "csv_path": "",
+    "motion_aware": {
+      "enabled": false,
+      "exposure_max_us_motion": 15000.0,
+      "recover_frames": 20,
+      "motion_threshold": 3.0
+    },
+    "rerun_on_sustained_saturation": {
+      "enabled": false,
+      "frac": 0.05,
+      "seconds": 5.0,
+      "max_reruns": 3
+    }
+  }
+}

@@ -1,0 +1,65 @@
+{
+ "_comment": "Realtime AVM stitch against the offline geometry rework (avm_pipeline run dir). SWITCHING VERSIONS: change only `calibration_dir` below - it is the single source for camera_k/{intrinsics.yml,lut.bin,weight.bin,gain.json}. A run dir that also ships gain.json gets its per-camera linear-light gain applied automatically (camera_k/gain.json wins over <lutRoot>/gain.json). Current target = 备选方案1 / alternate-1 = 20261204-2200_alt1n16_v1 (geom v1 + DP seam N=16 + gain). Rollback candidates: 20261204-1755_final_v1 (same, N=32), 20261204-1405_geom_v1 (geometry only, ramp8, no gain). 备选方案2 = 20261204-2030_vfov_v1 (3072x1166, vFOV 100.03deg, GPU 13.34ms p50) - use with config/live-avm-1166.json.",
+ "source": "camera",
+ "camera_count": 4,
+ "calibration_dir": "/home/a1/hik-4/avm_pipeline/20261204-2200_alt1n16_v1",
+ "lut_dir": "",
+ "stitch": {
+  "backend": "gpu",
+  "out_width": 3072,
+  "out_height": 768
+ },
+ "camera": {
+  "count": 4,
+  "serials": [
+   "DB3391027",
+   "DB3391030",
+   "DB3391045",
+   "DB3391073"
+  ],
+  "width": 1840,
+  "height": 1840,
+  "fps": 20.0,
+  "device_tick_hz": 1000000000.0,
+  "pixel_format": "BayerRG8",
+  "adc_bits": "Bits_12",
+  "exposure_us": 15000.0,
+  "gain_db": 10.0,
+  "software_trigger": false,
+  "device_order": "usb_port",
+  "image_node_num": 8,
+  "usb_transfer_ways": 8,
+  "usb_transfer_size": 1048576,
+  "grab_timeout_ms": 3000,
+  "grab_strategy": "OldestFirst",
+  "offset_x": 616,
+  "offset_y": 104
+ },
+ "replay": {
+  "dir": "data/replay/live1440",
+  "mode": "auto",
+  "loop": true,
+  "realtime": true,
+  "fps": 20.0,
+  "device_tick_hz": 1000000000.0
+ },
+ "gpu": {
+  "enabled": true,
+  "device_id": 0,
+  "use_pinned_host": true,
+  "streams": 1
+ },
+ "display": {
+  "backend": "file",
+  "out_path": "output/stitch-avm-geom-v1/panorama.png",
+  "jpeg_quality": 80,
+  "port": 8080,
+  "bitrate_bps": 6000000
+ },
+ "stats": {
+  "enabled": true,
+  "window": 300,
+  "csv_path": "",
+  "status_port": 0
+ }
+}

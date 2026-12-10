@@ -1,0 +1,70 @@
+{
+  "_comment": [
+    "EXPERIMENTAL / 实验用：3072x1166 垂直视野实验版 (avm_pipeline/20261204-2030_vfov_v1)。",
+    "不替代 config/live-avm-3072x768.json（交付版备选方案1）；需要回滚时改回那里的 calibration_dir。",
+    "SWITCHING VERSIONS: only calibration_dir carries camera_k/{intrinsics.yml,lut.bin,weight.bin,gain.json}.",
+    "This run ships its own gain.json (copied from 20261204-1755_final_v1, not re-estimated)."
+  ],
+  "source": "camera",
+  "camera_count": 4,
+  "calibration_dir": "/home/a1/hik-4/avm_pipeline/20261204-2030_vfov_v1",
+  "lut_dir": "",
+  "stitch": {
+    "backend": "gpu",
+    "out_width": 3072,
+    "out_height": 1166
+  },
+  "camera": {
+    "count": 4,
+    "serials": [
+      "DB3391027",
+      "DB3391030",
+      "DB3391045",
+      "DB3391073"
+    ],
+    "width": 1840,
+    "height": 1840,
+    "fps": 20.0,
+    "device_tick_hz": 1000000000.0,
+    "pixel_format": "BayerRG8",
+    "adc_bits": "Bits_12",
+    "exposure_us": 15000.0,
+    "gain_db": 10.0,
+    "software_trigger": false,
+    "device_order": "usb_port",
+    "image_node_num": 8,
+    "usb_transfer_ways": 8,
+    "usb_transfer_size": 1048576,
+    "grab_timeout_ms": 3000,
+    "grab_strategy": "OldestFirst",
+    "offset_x": 616,
+    "offset_y": 104
+  },
+  "replay": {
+    "dir": "data/replay/live1440",
+    "mode": "auto",
+    "loop": true,
+    "realtime": true,
+    "fps": 20.0,
+    "device_tick_hz": 1000000000.0
+  },
+  "gpu": {
+    "enabled": true,
+    "device_id": 0,
+    "use_pinned_host": true,
+    "streams": 1
+  },
+  "display": {
+    "backend": "file",
+    "out_path": "output/stitch-avm-1166/panorama.png",
+    "jpeg_quality": 80,
+    "port": 8080,
+    "bitrate_bps": 6000000
+  },
+  "stats": {
+    "enabled": true,
+    "window": 300,
+    "csv_path": "",
+    "status_port": 0
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "_comment": [
+    "Realtime AVM 3072x768 @10fps against the adaptive-feather run dir.",
+    "calibration_dir points at avm_pipeline/20261209-1230_feather_v1: N=16 hard",
+    "seam weights (weight.bin, rest) plus N=32 weights (weight_motion.bin, motion).",
+    "stitch.adaptive_feather switches to the wide set while the frame-difference",
+    "motion metric stays above motion_threshold for hysteresis_frames frames and",
+    "returns once it stays below threshold*0.5 for the same number of frames.",
+    "Set enabled=false for the old single-set N=16 behavior (rollback).",
+    "10fps variant: 4x1840@20 (271MB/s) unreliable on this host link; @10fps (135MB/s) is stable.",
+    "Display/status ports avoid 8080/8090 (used by other sessions)."
+  ],
+  "source": "camera",
+  "camera_count": 4,
+  "calibration_dir": "/home/a1/hik-4/avm_pipeline/20261209-1230_feather_v1",
+  "lut_dir": "",
+  "stitch": {
+    "backend": "gpu",
+    "out_width": 3072,
+    "out_height": 768,
+    "allow_invalid_weight_map": false,
+    "adaptive_feather": {
+      "enabled": true,
+      "motion_threshold": 3.0,
+      "hysteresis_frames": 2,
+      "alt_weight_file": "weight_motion.bin"
+    }
+  },
+  "camera": {
+    "count": 4,
+    "serials": [
+      "DB3391027",
+      "DB3391030",
+      "DB3391045",
+      "DB3391073"
+    ],
+    "width": 1840,
+    "height": 1840,
+    "fps": 10.0,
+    "device_tick_hz": 1000000000.0,
+    "pixel_format": "BayerRG8",
+    "adc_bits": "Bits_12",
+    "exposure_us": 15000.0,
+    "gain_db": 10.0,
+    "software_trigger": false,
+    "device_order": "usb_port",
+    "image_node_num": 8,
+    "usb_transfer_ways": 8,
+    "usb_transfer_size": 1048576,
+    "grab_timeout_ms": 3000,
+    "grab_strategy": "OldestFirst",
+    "offset_x": 616,
+    "offset_y": 104
+  },
+  "replay": {
+    "dir": "/home/a1/hik-4/avm_pipeline/20261209-1230_feather_v1/replay_1840",
+    "mode": "auto",
+    "loop": true,
+    "realtime": true,
+    "fps": 10.0,
+    "device_tick_hz": 1000000000.0
+  },
+  "gpu": {
+    "enabled": true,
+    "device_id": 0,
+    "use_pinned_host": true,
+    "streams": 1
+  },
+  "display": {
+    "backend": "mjpeg",
+    "out_path": "output/stitch-avm-feather/panorama.png",
+    "jpeg_quality": 80,
+    "port": 8091,
+    "bitrate_bps": 6000000
+  },
+  "stats": {
+    "enabled": true,
+    "window": 300,
+    "csv_path": "",
+    "status_port": 8092
+  }
+}
