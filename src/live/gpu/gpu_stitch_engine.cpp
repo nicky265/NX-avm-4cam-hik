@@ -549,6 +549,10 @@ struct GpuStitchEngine::Impl {
         cv::Mat weight_sum = cv::Mat::zeros(out_h, out_w, CV_32F);
         cv::Mat weight_sum_motion = cv::Mat::zeros(out_h, out_w, CV_32F);
         std::vector<cv::Mat> host_weights(static_cast<std::size_t>(camera_count));
+        // Geometric support of each camera: 255 where its LUT coordinate lands
+        // inside the source frame. The dynamic seam corridor is derived from the
+        // intersection of two of these, not from the baked weight>0 band.
+        std::vector<cv::Mat> host_map_masks(static_cast<std::size_t>(camera_count));
         std::vector<cv::Mat> host_motion_weights(
             adaptive_enabled ? static_cast<std::size_t>(camera_count) : 0);
 
@@ -690,14 +694,21 @@ struct GpuStitchEngine::Impl {
             int roi_min_y = std::numeric_limits<int>::max();
             int roi_max_x = std::numeric_limits<int>::min();
             int roi_max_y = std::numeric_limits<int>::min();
+            cv::Mat& map_mask = host_map_masks[static_cast<std::size_t>(camera)];
+            map_mask.create(out_h, out_w, CV_8U);
             for (int y = 0; y < out_h; ++y) {
                 const float* mapx = lut.mapx.ptr<float>(y);
                 const float* mapy = lut.mapy.ptr<float>(y);
+                std::uint8_t* mask_row = map_mask.ptr<std::uint8_t>(y);
                 float2* row = map.data() + static_cast<std::size_t>(y) * out_w;
                 for (int x = 0; x < out_w; ++x) {
                     const float fx = mapx[x];
                     const float fy = mapy[x];
                     row[x] = make_float2(fx, fy);
+                    mask_row[x] = (fx >= 0.0F && fy >= 0.0F && fx < static_cast<float>(src_w) &&
+                                   fy < static_cast<float>(src_h))
+                                      ? 255U
+                                      : 0U;
                     if (fx >= 0.0F) {
                         const int ix = static_cast<int>(std::floor(fx));
                         const int iy = static_cast<int>(std::floor(fy));
@@ -1047,19 +1058,10 @@ struct GpuStitchEngine::Impl {
             params.src_w = src_w;
             params.src_h = src_h;
             params.static_weights = host_weights;
-            params.valid_masks.clear();
-            for (int camera = 0; camera < camera_count; ++camera) {
-                cv::Mat mask(static_cast<int>(out_h), static_cast<int>(out_w), CV_8U);
-                for (int y = 0; y < mask.rows; ++y) {
-                    const float* src_row =
-                        host_weights[static_cast<std::size_t>(camera)].ptr<float>(y);
-                    std::uint8_t* dst_row = mask.ptr<std::uint8_t>(y);
-                    for (int x = 0; x < mask.cols; ++x) {
-                        dst_row[x] = src_row[x] > 0.0F ? 255U : 0U;
-                    }
-                }
-                params.valid_masks.push_back(std::move(mask));
-            }
+            // Map support, not weight>0: the baked hard cut is already welded
+            // in place, so its >0 band is only the ~feather width wide and
+            // would confine the DP to a handful of pixels.
+            params.valid_masks = host_map_masks;
             params.host_table = cam_table.data();
             params.device_table = d_cam_buffers;
             auto runtime = std::make_unique<gpu::DynamicSeamRuntime>();

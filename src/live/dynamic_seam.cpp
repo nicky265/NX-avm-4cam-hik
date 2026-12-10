@@ -37,6 +37,88 @@ float median9(const float* padded, int row) {
 
 }  // namespace
 
+int seamPxToCells(int pixels, int grid_div, bool round_up) noexcept {
+    const int divisor = std::max(1, grid_div);
+    const int value = std::max(0, pixels);
+    if (round_up) {
+        return (value + divisor - 1) / divisor;
+    }
+    return value / divisor;
+}
+
+void computeSeamRowBounds(const std::uint8_t* band, const float* x_eq, int rows, int cols,
+                          int feather_px, int corridor_px, int grid_div, std::vector<int>* low,
+                          std::vector<int>* high, int* pinned_rows, int* empty_rows) {
+    low->assign(static_cast<std::size_t>(rows), -1);
+    high->assign(static_cast<std::size_t>(rows), -1);
+    if (pinned_rows != nullptr) {
+        *pinned_rows = 0;
+    }
+    if (empty_rows != nullptr) {
+        *empty_rows = 0;
+    }
+    const int divisor = std::max(1, grid_div);
+    // A 16 px feather on a 1/4 grid is 2 cells per side, not 8 cells.
+    const int half_cells = seamPxToCells(std::max(0, feather_px), 2 * divisor, true);
+    const int corridor_cells = seamPxToCells(std::max(0, corridor_px), divisor, false);
+    for (int row = 0; row < rows; ++row) {
+        const std::uint8_t* band_row = band + static_cast<std::size_t>(row) * cols;
+        int band_lo = -1;
+        int band_hi = -1;
+        for (int col = 0; col < cols; ++col) {
+            if (band_row[col] != 0) {
+                if (band_lo < 0) {
+                    band_lo = col;
+                }
+                band_hi = col;
+            }
+        }
+        const float center = x_eq[row];
+        if (band_lo < 0) {
+            // No shared map support on this row: hard cut at the baked seam.
+            if (!std::isfinite(center)) {
+                continue;
+            }
+            const int pinned = std::clamp(static_cast<int>(std::lround(center)), 0, cols - 1);
+            (*low)[static_cast<std::size_t>(row)] = pinned;
+            (*high)[static_cast<std::size_t>(row)] = pinned;
+            if (empty_rows != nullptr) {
+                ++*empty_rows;
+            }
+            continue;
+        }
+        const bool finite_center = std::isfinite(center);
+        int lo = band_lo + half_cells;
+        int hi = band_hi - half_cells;
+        if (finite_center) {
+            lo = std::max(lo, static_cast<int>(std::ceil(center)) - corridor_cells);
+            hi = std::min(hi, static_cast<int>(std::floor(center)) + corridor_cells);
+        }
+        lo = std::max(lo, 0);
+        hi = std::min(hi, cols - 1);
+        if (lo > hi) {
+            if (!finite_center) {
+                continue;
+            }
+            // No usable freedom on this row: pin the DP to the baked seam
+            // column (a hard cut) instead of the old band_lo+1..band_hi-1
+            // fallback, which on a narrow band collapsed to a single cell and
+            // made every frame look static.
+            const int pinned = std::clamp(static_cast<int>(std::lround(center)), band_lo, band_hi);
+            if (pinned < 0 || pinned >= cols) {
+                continue;
+            }
+            lo = pinned;
+            hi = pinned;
+            if (pinned_rows != nullptr) {
+                ++*pinned_rows;
+            }
+        }
+        (*low)[static_cast<std::size_t>(row)] = lo;
+        (*high)[static_cast<std::size_t>(row)] = hi;
+    }
+}
+
 void filterSeamPath(const float* raw_path, int rows, int cols, const float* x_eq, int corridor,
                     std::vector<float>* path) {
     path->assign(static_cast<std::size_t>(rows), std::numeric_limits<float>::quiet_NaN());
@@ -319,6 +401,17 @@ SeamBandStats applySeamBandWeights(std::vector<cv::Mat>* weights,
     const cv::Mat& valid_b = valid_masks[static_cast<std::size_t>(camera_b)];
     const cv::Mat& base_a = static_weights[static_cast<std::size_t>(camera_a)];
     const cv::Mat& base_b = static_weights[static_cast<std::size_t>(camera_b)];
+    // Any camera other than the pair is baked in place; writing 1-t/t on top of
+    // a pixel a third camera already owns would make the canvas sum to >1.
+    std::vector<std::size_t> others;
+    others.reserve(static_weights.size());
+    for (std::size_t camera = 0; camera < static_weights.size(); ++camera) {
+        if (camera != static_cast<std::size_t>(camera_a) &&
+            camera != static_cast<std::size_t>(camera_b) &&
+            static_weights[camera].size() == base_a.size()) {
+            others.push_back(camera);
+        }
+    }
     const int height = std::min(weight_a.rows, static_cast<int>(path_full.size()));
     const int width = weight_a.cols;
     const int slack = 4;
@@ -355,6 +448,21 @@ SeamBandStats applySeamBandWeights(std::vector<cv::Mat>* weights,
                 continue;
             }
             const float t = std::clamp((static_cast<float>(col) - left) / feather, 0.0F, 1.0F);
+            bool blocked = false;
+            for (std::size_t other : others) {
+                if (static_weights[other].ptr<float>(row)[col] > 1e-6F) {
+                    blocked = true;
+                    break;
+                }
+            }
+            if (blocked) {
+                // Keep the baked partition of unity; the band ramps around the
+                // pixel instead of through it.
+                ++stats.pixels_blocked_third_camera;
+                row_a[col] = base_row_a[col];
+                row_b[col] = base_row_b[col];
+                continue;
+            }
             row_a[col] = 1.0F - t;
             row_b[col] = t;
             ++stats.pixels_written;

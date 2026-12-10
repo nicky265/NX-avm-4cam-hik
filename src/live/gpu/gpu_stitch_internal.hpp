@@ -135,11 +135,4 @@ cudaError_t launchSeamDp(const float* energy, const std::uint8_t* band, const fl
                          float kappa, int corridor, float* path, std::int8_t* back,
                          int* parent, cudaStream_t stream) noexcept;
 
-/// Per-row search window for the DP: band extent shrunk by feather/2, clamped to
-/// x_eq +/- corridor, with the same fallback as the offline solver. A row with
-/// no usable band gets (-1, -1).
-void computeSeamRowBounds(const std::uint8_t* band, const float* x_eq, int rows, int cols,
-                          int feather, int corridor, std::vector<int>* low,
-                          std::vector<int>* high);
-
 }  // namespace hikquad::live::gpu

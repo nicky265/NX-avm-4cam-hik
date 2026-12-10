@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -68,54 +69,6 @@ std::vector<cv::Mat> makeValidMasks(const std::vector<cv::Mat>& weights, int cou
 
 }  // namespace
 
-void computeSeamRowBounds(const std::uint8_t* band, const float* x_eq, int rows, int cols,
-                          int feather, int corridor, std::vector<int>* low,
-                          std::vector<int>* high) {
-    low->assign(static_cast<std::size_t>(rows), -1);
-    high->assign(static_cast<std::size_t>(rows), -1);
-    const float half = static_cast<float>(feather) * 0.5F;
-    for (int row = 0; row < rows; ++row) {
-        const std::uint8_t* band_row = band + static_cast<std::size_t>(row) * cols;
-        int band_lo = -1;
-        int band_hi = -1;
-        for (int col = 0; col < cols; ++col) {
-            if (band_row[col] != 0) {
-                if (band_lo < 0) {
-                    band_lo = col;
-                }
-                band_hi = col;
-            }
-        }
-        if (band_lo < 0) {
-            continue;
-        }
-        const float center = x_eq[row];
-        const bool finite_center = std::isfinite(center);
-        int lo = static_cast<int>(std::ceil(static_cast<float>(band_lo) + half));
-        int hi = static_cast<int>(std::floor(static_cast<float>(band_hi) - half));
-        if (finite_center) {
-            lo = std::max(lo, static_cast<int>(std::ceil(center - static_cast<float>(corridor))));
-            hi = std::min(hi, static_cast<int>(std::floor(center + static_cast<float>(corridor))));
-        }
-        lo = std::max(lo, 0);
-        hi = std::min(hi, cols - 1);
-        if (lo > hi) {
-            lo = std::max(band_lo + 1, 0);
-            hi = std::min(band_hi - 1, cols - 1);
-            if (finite_center) {
-                lo = std::max(lo,
-                              static_cast<int>(std::ceil(center - static_cast<float>(corridor))));
-                hi = std::min(hi,
-                              static_cast<int>(std::floor(center + static_cast<float>(corridor))));
-            }
-        }
-        if (lo > hi) {
-            continue;
-        }
-        (*low)[static_cast<std::size_t>(row)] = lo;
-        (*high)[static_cast<std::size_t>(row)] = hi;
-    }
-}
 
 DynamicSeamRuntime::DynamicSeamRuntime() = default;
 
@@ -170,8 +123,22 @@ bool DynamicSeamRuntime::init(const Params& params) {
                        ? std::vector<cv::Mat>(params.valid_masks.begin(),
                                               params.valid_masks.begin() + camera_count_)
                        : makeValidMasks(static_host_, camera_count_);
+    for (int camera = 0; camera < camera_count_; ++camera) {
+        const cv::Mat& mask = valid_masks_[static_cast<std::size_t>(camera)];
+        if (mask.type() != CV_8U || mask.rows != out_h_ || mask.cols != out_w_) {
+            return bail("map support masks do not match the output geometry");
+        }
+    }
+    corridor_px_ = std::max(1, cfg_.corridor_px);
+    corridor_cells_ = std::max(1, seamPxToCells(corridor_px_, grid_div_, false));
 
-    // ---- geometry: equal-weight locus and shared-coverage band --------------
+    // ---- geometry: equal-weight locus and geometric support ----------------
+    // The corridor is defined by the intersection of the two cameras' map
+    // support (where both LUT coordinates land inside the source frame), NOT by
+    // the baked hard cut: the baked feather band is only ~N px wide, while the
+    // support is the real range the DP may move the seam through.
+    const Clock::time_point geometry_begin = Clock::now();
+    float support_build_ms = 0.0F;
     seams_.clear();
     for (const auto& pair : pairs) {
         Seam seam;
@@ -198,6 +165,9 @@ bool DynamicSeamRuntime::init(const Params& params) {
         }
         seam.x_eq_grid.assign(static_cast<std::size_t>(rows_), kNaN);
         seam.band.assign(static_cast<std::size_t>(rows_) * cols_, 0);
+        seam.support_lo.assign(static_cast<std::size_t>(rows_), -1);
+        seam.support_hi.assign(static_cast<std::size_t>(rows_), -1);
+        const Clock::time_point support_begin = Clock::now();
         int band_cells = 0;
         for (int r = 0; r < rows_; ++r) {
             const int oy = std::min(r * grid_div_ + grid_div_ / 2, out_h_ - 1);
@@ -205,16 +175,30 @@ bool DynamicSeamRuntime::init(const Params& params) {
                 seam.x_eq_grid[static_cast<std::size_t>(r)] =
                     seam.x_eq_full[static_cast<std::size_t>(oy)] / static_cast<float>(grid_div_);
             }
-            const float* wa = static_host_[static_cast<std::size_t>(seam.camera_a)].ptr<float>(oy);
-            const float* wb = static_host_[static_cast<std::size_t>(seam.camera_b)].ptr<float>(oy);
+            // Without a baked seam column on this row there is nothing to
+            // move: keep the row out of the DP (supports can overlap where the
+            // static partition never produced a seam, e.g. a camera whose
+            // weight is zero everywhere).
+            if (!std::isfinite(seam.x_eq_grid[static_cast<std::size_t>(r)])) {
+                continue;
+            }
+            const std::uint8_t* allow_a =
+                valid_masks_[static_cast<std::size_t>(seam.camera_a)].ptr<std::uint8_t>(oy);
+            const std::uint8_t* allow_b =
+                valid_masks_[static_cast<std::size_t>(seam.camera_b)].ptr<std::uint8_t>(oy);
             for (int c = 0; c < cols_; ++c) {
                 const int ox = std::min(c * grid_div_ + grid_div_ / 2, out_w_ - 1);
-                if (wa[ox] > 0.0F && wb[ox] > 0.0F) {
+                if (allow_a[ox] != 0 && allow_b[ox] != 0) {
                     seam.band[static_cast<std::size_t>(r) * cols_ + c] = 1;
+                    if (seam.support_lo[static_cast<std::size_t>(r)] < 0) {
+                        seam.support_lo[static_cast<std::size_t>(r)] = c;
+                    }
+                    seam.support_hi[static_cast<std::size_t>(r)] = c;
                     ++band_cells;
                 }
             }
         }
+        support_build_ms += msSince(support_begin);
         // Orientation: the left camera must own the higher weight left of x_eq.
         for (int y = 0; y < out_h_; ++y) {
             const float xeq = seam.x_eq_full[static_cast<std::size_t>(y)];
@@ -232,19 +216,78 @@ bool DynamicSeamRuntime::init(const Params& params) {
             break;
         }
         seam.previous_full.assign(static_cast<std::size_t>(out_h_), kNaN);
+        seam.applied_full.assign(static_cast<std::size_t>(out_h_), kNaN);
+        seam.row_lo.assign(static_cast<std::size_t>(rows_), -1);
+        seam.row_hi.assign(static_cast<std::size_t>(rows_), -1);
+        computeSeamRowBounds(seam.band.data(), seam.x_eq_grid.data(), rows_, cols_,
+                             cfg_.feather_px, corridor_px_, grid_div_, &seam.row_lo,
+                             &seam.row_hi, &seam.pinned_rows, &seam.empty_rows);
         {
             int finite_rows = 0;
             for (float value : seam.x_eq_full) {
                 finite_rows += std::isfinite(value) ? 1 : 0;
             }
+            // Support width distribution over the rows that have shared
+            // support: the offline report quotes p5/p50/p95 per seam.
+            std::vector<int> widths;
+            widths.reserve(static_cast<std::size_t>(rows_));
+            int lo_min = out_w_;
+            int lo_max = -1;
+            int hi_min = out_w_;
+            int hi_max = -1;
+            int window_cells = 0;
+            int support_rows = 0;
+            for (int r = 0; r < rows_; ++r) {
+                const int lo = seam.support_lo[static_cast<std::size_t>(r)];
+                const int hi = seam.support_hi[static_cast<std::size_t>(r)];
+                if (lo < 0) {
+                    continue;
+                }
+                ++support_rows;
+                widths.push_back(hi - lo + 1);
+                lo_min = std::min(lo_min, lo);
+                lo_max = std::max(lo_max, lo);
+                hi_min = std::min(hi_min, hi);
+                hi_max = std::max(hi_max, hi);
+                if (seam.row_lo[static_cast<std::size_t>(r)] >= 0) {
+                    window_cells += seam.row_hi[static_cast<std::size_t>(r)] -
+                                    seam.row_lo[static_cast<std::size_t>(r)] + 1;
+                }
+            }
+            const auto percentile = [](const std::vector<int>& sorted, double q) {
+                if (sorted.empty()) {
+                    return 0;
+                }
+                std::size_t index = static_cast<std::size_t>(
+                    std::llround(q * static_cast<double>(sorted.size() - 1)));
+                index = std::min(index, sorted.size() - 1);
+                return sorted[index];
+            };
+            std::vector<int> sorted = widths;
+            std::sort(sorted.begin(), sorted.end());
+            const int window_min = support_rows > 0 ? window_cells / support_rows : 0;
             std::fprintf(stderr,
                          "INFO dynamic_seam: seam %d cameras %d|%d grid=%dx%d band_cells=%d "
-                         "x_eq_rows=%d\n",
+                         "x_eq_rows=%d support_rows=%d support_lo=%d..%d support_hi=%d..%d "
+                         "support_px[lo,hi]=[%d,%d] width_cells_p5/p50/p95=%d/%d/%d "
+                         "width_px_p50=%d corridor_cells=%d window_cells_mean=%d pinned_rows=%d "
+                         "empty_rows=%d support_build_ms=%.2f\n",
                          static_cast<int>(seams_.size()), pair.first, pair.second, cols_, rows_,
-                         band_cells, finite_rows);
+                         band_cells, finite_rows, support_rows, lo_min, lo_max, hi_min, hi_max,
+                         lo_min * grid_div_, (hi_max + 1) * grid_div_ - 1,
+                         percentile(sorted, 0.05), percentile(sorted, 0.50),
+                         percentile(sorted, 0.95),
+                         percentile(sorted, 0.50) * grid_div_, corridor_cells_,
+                         window_min, seam.pinned_rows, seam.empty_rows, support_build_ms);
         }
         seams_.push_back(std::move(seam));
     }
+
+    std::fprintf(stderr,
+                 "INFO dynamic_seam: init support_build_ms=%.2f geometry_ms=%.2f "
+                 "corridor_cells=%d corridor_px=%d grid_div=%d feather_px=%d\n",
+                 support_build_ms, msSince(geometry_begin), corridor_cells_, corridor_px_,
+                 grid_div_, cfg_.feather_px);
 
     // ---- device buffers -----------------------------------------------------
     const std::size_t cells = static_cast<std::size_t>(rows_) * cols_;
@@ -282,13 +325,8 @@ bool DynamicSeamRuntime::init(const Params& params) {
             releaseDevice();
             return false;
         }
-        // Band and x_eq never change after init; the per-row search window is
-        // derived once here so the DP only walks ~corridor cells per row.
-        std::vector<int> row_low;
-        std::vector<int> row_high;
-        computeSeamRowBounds(seam.band.data(), seam.x_eq_grid.data(), rows_, cols_,
-                             cfg_.feather_px, std::max(1, cfg_.corridor_px / grid_div_), &row_low,
-                             &row_high);
+        // Band and x_eq never change after init; the per-row search window was
+        // derived above so the DP only walks ~corridor cells per row.
         if (!cudaOk(cudaMemcpy(seam.d_band, seam.band.data(), sizeof(std::uint8_t) * cells,
                                cudaMemcpyHostToDevice),
                     "cudaMemcpy(seam band)", true) ||
@@ -296,11 +334,11 @@ bool DynamicSeamRuntime::init(const Params& params) {
                                sizeof(float) * static_cast<std::size_t>(rows_),
                                cudaMemcpyHostToDevice),
                     "cudaMemcpy(seam x_eq)", true) ||
-            !cudaOk(cudaMemcpy(seam.d_row_lo, row_low.data(),
+            !cudaOk(cudaMemcpy(seam.d_row_lo, seam.row_lo.data(),
                                sizeof(int) * static_cast<std::size_t>(rows_),
                                cudaMemcpyHostToDevice),
                     "cudaMemcpy(seam row low)", true) ||
-            !cudaOk(cudaMemcpy(seam.d_row_hi, row_high.data(),
+            !cudaOk(cudaMemcpy(seam.d_row_hi, seam.row_hi.data(),
                                sizeof(int) * static_cast<std::size_t>(rows_),
                                cudaMemcpyHostToDevice),
                     "cudaMemcpy(seam row high)", true)) {
@@ -396,12 +434,24 @@ bool DynamicSeamRuntime::init(const Params& params) {
         return false;
     }
 
+    if (const char* trace_path = std::getenv("HIKQUAD_SEAM_TRACE");
+        trace_path != nullptr && trace_path[0] != '\0') {
+        trace_file_ = std::fopen(trace_path, "w");
+        if (trace_file_ != nullptr) {
+            std::fprintf(trace_file_, "frame,seam,row,x_grid,x_full\n");
+            std::fflush(trace_file_);
+            std::fprintf(stderr, "INFO dynamic_seam: path trace -> %s\n", trace_path);
+        } else {
+            std::fprintf(stderr, "WARN dynamic_seam: cannot open trace file %s\n", trace_path);
+        }
+    }
     ready_ = true;
     failed_ = false;
     pending_ = false;
     buf_ = 0;
     applied_buffer_ = -1;
     solved_frames_ = 0;
+    applied_frames_ = 0;
     fallback_count_ = 0;
     timers_ = SeamStageTimers{};
     filtered_.clear();
@@ -409,6 +459,10 @@ bool DynamicSeamRuntime::init(const Params& params) {
 }
 
 void DynamicSeamRuntime::shutdown() {
+    if (trace_file_ != nullptr) {
+        std::fclose(trace_file_);
+        trace_file_ = nullptr;
+    }
     if (seam_stream_ != nullptr) {
         (void)cudaStreamSynchronize(seam_stream_);
     }
@@ -618,7 +672,6 @@ void DynamicSeamRuntime::afterImages(int frame_index, cudaStream_t compute,
     }
     (void)cudaEventRecord(ev_stage_[2], seam_stream_);
 
-    const int corridor_grid = std::max(1, cfg_.corridor_px / std::max(1, grid_div_));
     for (int k = 0; k < seam_count_; ++k) {
         Seam& seam = seams_[static_cast<std::size_t>(k)];
         const std::size_t path_bytes = sizeof(float) * static_cast<std::size_t>(rows_);
@@ -630,7 +683,7 @@ void DynamicSeamRuntime::afterImages(int frame_index, cudaStream_t compute,
         }
         if (!cudaOk(launchSeamDp(seam.d_energy, seam.d_band, seam.d_x_eq, seam.d_row_lo,
                                  seam.d_row_hi, rows_, cols_, static_cast<float>(cfg_.lambda),
-                                 static_cast<float>(cfg_.kappa), corridor_grid, seam.d_path,
+                                 static_cast<float>(cfg_.kappa), corridor_cells_, seam.d_path,
                                  seam.d_back, seam.d_parent, seam_stream_),
                     "seam DP kernel", true)) {
             (void)fail("seam DP kernel failed", compute);
@@ -691,12 +744,11 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
     const Clock::time_point smooth_begin = Clock::now();
     std::vector<std::vector<float>> path_full(static_cast<std::size_t>(seam_count_));
     filtered_.assign(static_cast<std::size_t>(seam_count_), SeamPath{});
-    const int corridor_grid = std::max(1, cfg_.corridor_px / std::max(1, grid_div_));
     for (int k = 0; k < seam_count_; ++k) {
         Seam& seam = seams_[static_cast<std::size_t>(k)];
         const float* raw = h_path_ptr_ + static_cast<std::size_t>(k) * rows_;
         SeamPath filtered;
-        filterSeamPath(raw, rows_, cols_, seam.x_eq_grid.data(), corridor_grid, &filtered.path);
+        filterSeamPath(raw, rows_, cols_, seam.x_eq_grid.data(), corridor_cells_, &filtered.path);
         filtered.missing_rows = 0;
         int finite = 0;
         for (float value : filtered.path) {
@@ -734,13 +786,52 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
     }
     timers_.smooth_ms = msSince(smooth_begin);
 
+    // ---- restore the previous frame's feather ramps -------------------------
+    // `scratch_` persists between frames and applySeamBandWeights only repaints
+    // its own +/- (feather/2 + 4) window, so a seam that moved away would leave
+    // the previous frame's 1-t/t ramp in the plane (and, because only the new
+    // rect is uploaded, on the device as well). Put the old window back to the
+    // baked weights first; the new band is painted on top afterwards.
+    const int band_slack = std::max(0, cfg_.feather_px / 2 + kBandSlack);
+    const int half_feather = std::max(1, cfg_.feather_px) / 2;
+    for (Seam& seam : seams_) {
+        const std::vector<float>& old = seam.applied_full;
+        if (static_cast<int>(old.size()) != out_h_) {
+            continue;
+        }
+        cv::Mat& plane_a = scratch_[static_cast<std::size_t>(seam.camera_a)];
+        cv::Mat& plane_b = scratch_[static_cast<std::size_t>(seam.camera_b)];
+        const cv::Mat& base_a = static_host_[static_cast<std::size_t>(seam.camera_a)];
+        const cv::Mat& base_b = static_host_[static_cast<std::size_t>(seam.camera_b)];
+        for (int y = 0; y < out_h_; ++y) {
+            const float x = old[static_cast<std::size_t>(y)];
+            if (!std::isfinite(x)) {
+                continue;
+            }
+            const int left = std::max(0, static_cast<int>(std::floor(x)) - half_feather - band_slack);
+            const int right =
+                std::min(out_w_ - 1, static_cast<int>(std::ceil(x)) + half_feather + band_slack);
+            float* row_a = plane_a.ptr<float>(y);
+            float* row_b = plane_b.ptr<float>(y);
+            const float* base_row_a = base_a.ptr<float>(y);
+            const float* base_row_b = base_b.ptr<float>(y);
+            for (int c = left; c <= right; ++c) {
+                row_a[c] = base_row_a[c];
+                row_b[c] = base_row_b[c];
+            }
+        }
+    }
+
     // ---- rewrite the feather band of the scratch planes ---------------------
     const Clock::time_point weight_begin = Clock::now();
+    int blocked_third_camera = 0;
     for (int k = 0; k < seam_count_; ++k) {
         const Seam& seam = seams_[static_cast<std::size_t>(k)];
-        (void)applySeamBandWeights(&scratch_, valid_masks_, static_host_, seam.camera_a,
-                                   seam.camera_b, path_full[static_cast<std::size_t>(k)],
-                                   cfg_.feather_px);
+        const SeamBandStats stats =
+            applySeamBandWeights(&scratch_, valid_masks_, static_host_, seam.camera_a,
+                                 seam.camera_b, path_full[static_cast<std::size_t>(k)],
+                                 cfg_.feather_px);
+        blocked_third_camera += stats.pixels_blocked_third_camera;
     }
     for (int k = 0; k < seam_count_; ++k) {
         const Seam& seam = seams_[static_cast<std::size_t>(k)];
@@ -905,9 +996,22 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
             path_min = std::min(path_min, static_cast<int>(std::lround(x)));
             path_max = std::max(path_max, static_cast<int>(std::lround(x)));
         }
+        // The upload must also cover last frame's rect: that is where the
+        // restore above changed the plane back to the baked weights.
+        if (static_cast<int>(seam.applied_full.size()) == out_h_) {
+            for (int y = 0; y < out_h_; ++y) {
+                const float x = seam.applied_full[static_cast<std::size_t>(y)];
+                if (!std::isfinite(x)) {
+                    continue;
+                }
+                lo = std::min(lo, static_cast<int>(std::floor(x)) - slack);
+                hi = std::max(hi, static_cast<int>(std::ceil(x)) + slack);
+            }
+        }
         if (hi < lo) {
             seam.first_col = 0;
             seam.last_col = -1;
+            seam.applied_full = full;
             continue;
         }
         lo = std::max(0, lo);
@@ -961,7 +1065,7 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
         staging_in_use_ = true;
     }
     copy_events_pending_ = true;
-    diag_unpaired_cols_ += unpaired_cols;
+    diag_unpaired_cols_ += unpaired_cols + blocked_third_camera;
     diag_unpaired_core_px_ += unpaired_core_px;
     diag_path_min_ = path_min;
     diag_path_max_ = path_max;
@@ -980,6 +1084,59 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
     have_weights_ = true;
     buf_ ^= 1;
     ++applied_frames_;
+    // Per-frame, per-seam diagnostics: proves on site whether the seam is
+    // actually moving (the old build converged to one column every frame).
+    for (int k = 0; k < seam_count_; ++k) {
+        const Seam& seam = seams_[static_cast<std::size_t>(k)];
+        const std::vector<float>& full = path_full[static_cast<std::size_t>(k)];
+        int seam_min = out_w_;
+        int seam_max = -1;
+        for (float x : full) {
+            if (!std::isfinite(x)) {
+                continue;
+            }
+            seam_min = std::min(seam_min, static_cast<int>(std::lround(x)));
+            seam_max = std::max(seam_max, static_cast<int>(std::lround(x)));
+        }
+        if (seam_max < 0) {
+            seam_min = -1;
+        }
+        std::fprintf(stderr,
+                     "INFO dynamic_seam: frame=%d seam=%d cameras=%d|%d path_min=%d path_max=%d "
+                     "span_px=%d support_px=[%d,%d]\n",
+                     applied_frames_, k, seam.camera_a, seam.camera_b, seam_min, seam_max,
+                     seam_max >= 0 ? seam_max - seam_min : 0,
+                     seam.support_lo.empty() ? -1 : *std::min_element(seam.support_lo.begin(),
+                                                                     seam.support_lo.end()) *
+                                                          grid_div_,
+                     seam.support_hi.empty() ? -1
+                                             : (*std::max_element(seam.support_hi.begin(),
+                                                                  seam.support_hi.end()) +
+                                                1) *
+                                                       grid_div_ -
+                                                   1);
+    }
+    if (trace_file_ != nullptr) {
+        for (int k = 0; k < seam_count_; ++k) {
+            const Seam& seam = seams_[static_cast<std::size_t>(k)];
+            const std::vector<float>& full = path_full[static_cast<std::size_t>(k)];
+            for (int y = 0; y < out_h_; ++y) {
+                const float x = full[static_cast<std::size_t>(y)];
+                if (!std::isfinite(x)) {
+                    continue;
+                }
+                const int r = std::min(y / grid_div_, rows_ - 1);
+                const float grid = seam.filtered.path[static_cast<std::size_t>(r)];
+                std::fprintf(trace_file_, "%d,%d,%d,%.3f,%.3f\n", applied_frames_, k, y,
+                             static_cast<double>(grid), static_cast<double>(x));
+            }
+        }
+        std::fflush(trace_file_);
+    }
+    // The plane now holds this frame's path; next frame restores from here.
+    for (int k = 0; k < seam_count_; ++k) {
+        seams_[static_cast<std::size_t>(k)].applied_full = path_full[static_cast<std::size_t>(k)];
+    }
     if ((applied_frames_ % 10) == 0) {
         int clamped_rows = 0;
         for (const SeamPath& path : filtered_) {

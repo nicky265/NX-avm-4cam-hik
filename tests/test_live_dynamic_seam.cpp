@@ -338,6 +338,85 @@ void comparePaths(const char* label, const std::vector<double>& expected,
     CHECK_MSG(nan_mismatch == 0, std::string(label) + " disagrees on the rows with no band");
 }
 
+// Unit: the pixel <-> grid-cell contract and the DP row window. Regression
+// for "dynamic seam never moves": the DP window used to be derived by
+// subtracting `feather/2` *pixels* from a *cell* index, so a 16 px band on a
+// 1/4 grid collapsed to +-1 cell and every frame converged to the same column.
+void runConversionChecks() {
+    std::printf("pixel<->cell unit conversion\n");
+    using hikquad::live::computeSeamRowBounds;
+    using hikquad::live::seamPxToCells;
+
+    CHECK(seamPxToCells(16, 4, true) == 4);   // ceil(16/4)
+    CHECK(seamPxToCells(16, 4, false) == 4);  // floor(16/4)
+    CHECK(seamPxToCells(16, 8, true) == 2);
+    CHECK(seamPxToCells(17, 4, true) == 5);   // conservative round-up
+    CHECK(seamPxToCells(96, 4, false) == 24);
+    CHECK(seamPxToCells(96, 3, false) == 32);
+    CHECK(seamPxToCells(0, 4, true) == 0);
+    // Round-trip: 2 cells on a 1/4 grid are exactly one 8 px half-feather.
+    CHECK(seamPxToCells(16, 2 * 4, true) * 4 == 8);
+
+    constexpr int kRows = 4;
+    constexpr int kCols = 480;  // 1920 px / 4
+    std::vector<std::uint8_t> band(static_cast<std::size_t>(kRows) * kCols, 0);
+    std::vector<float> x_eq(kRows, 100.0F);
+    std::vector<int> low;
+    std::vector<int> high;
+    int pinned = 0;
+    int empty = 0;
+
+    // Wide geometric support (the new corridor source), baked seam at cell 100:
+    // feather 16 px -> 2 cells inset each side, corridor 96 px -> 24 cells.
+    for (int r = 0; r < kRows; ++r) {
+        for (int c = 64; c <= 371; ++c) {
+            band[static_cast<std::size_t>(r) * kCols + c] = 1;
+        }
+    }
+    computeSeamRowBounds(band.data(), x_eq.data(), kRows, kCols, 16, 96, 4, &low, &high, &pinned,
+                         &empty);
+    CHECK(pinned == 0);
+    CHECK(empty == 0);
+    for (int r = 0; r < kRows; ++r) {
+        // center +- corridor, intersected with the support inset by 2 cells.
+        CHECK(low[static_cast<std::size_t>(r)] == 76);
+        CHECK(high[static_cast<std::size_t>(r)] == 124);
+        CHECK(high[static_cast<std::size_t>(r)] - low[static_cast<std::size_t>(r)] + 1 == 49);
+    }
+
+    // Old-code regression: a 16 px *baked band* (4 cells wide) must now pin to a
+    // single column instead of silently becoming a +-1 cell window. The window
+    // comes from the support band, not from the baked hard cut.
+    std::fill(band.begin(), band.end(), 0);
+    for (int r = 0; r < kRows; ++r) {
+        for (int c = 98; c <= 101; ++c) {
+            band[static_cast<std::size_t>(r) * kCols + c] = 1;
+        }
+    }
+    pinned = 0;
+    empty = 0;
+    computeSeamRowBounds(band.data(), x_eq.data(), kRows, kCols, 16, 96, 4, &low, &high, &pinned,
+                         &empty);
+    for (int r = 0; r < kRows; ++r) {
+        CHECK(low[static_cast<std::size_t>(r)] == 100);
+        CHECK(high[static_cast<std::size_t>(r)] == 100);
+    }
+    CHECK(pinned == kRows);
+
+    // Empty support intersection: hard cut at x_eq, counted, never skipped.
+    std::fill(band.begin(), band.end(), 0);
+    pinned = 0;
+    empty = 0;
+    computeSeamRowBounds(band.data(), x_eq.data(), kRows, kCols, 16, 96, 4, &low, &high, &pinned,
+                         &empty);
+    for (int r = 0; r < kRows; ++r) {
+        CHECK(low[static_cast<std::size_t>(r)] == 100);
+        CHECK(high[static_cast<std::size_t>(r)] == 100);
+    }
+    CHECK(empty == kRows);
+    CHECK(pinned == 0);
+}
+
 void runSolverChecks() {
     std::printf("solveSeamPathCpu vs reference, then CUDA DP vs CPU\n");
     struct Case {
@@ -625,6 +704,7 @@ void runEngineChecks() {
 
 int main() {
     try {
+        runConversionChecks();
         runSolverChecks();
         runWeightChecks();
         runEngineChecks();

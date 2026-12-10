@@ -86,8 +86,27 @@ bool solveSeamPathGpuForTest(const std::vector<float>& energy,
     }
     std::vector<int> row_low;
     std::vector<int> row_high;
-    gpu::computeSeamRowBounds(band.data(), x_eq.data(), rows, cols, feather, corridor, &row_low,
-                              &row_high);
+    // The hook's feather/corridor are grid cells: grid_div=1 keeps the
+    // conversion identity while still routing through the one shared helper.
+    int pinned_rows = 0;
+    computeSeamRowBounds(band.data(), x_eq.data(), rows, cols, feather, corridor, 1, &row_low,
+                         &row_high, &pinned_rows);
+    // solveSeamPathCpu (the test reference) keeps rows without a band as NaN;
+    // the live runtime pins them to x_eq as a hard-cut stability choice. Keep
+    // the solver contract here so CPU and GPU stay comparable.
+    for (int row = 0; row < rows; ++row) {
+        bool empty_row = true;
+        for (int col = 0; col < cols; ++col) {
+            if (band[static_cast<std::size_t>(row) * cols + col] != 0) {
+                empty_row = false;
+                break;
+            }
+        }
+        if (empty_row) {
+            row_low[static_cast<std::size_t>(row)] = -1;
+            row_high[static_cast<std::size_t>(row)] = -1;
+        }
+    }
     bool ok = cudaMemcpy(d_energy, energy.data(), sizeof(float) * cells,
                          cudaMemcpyHostToDevice) == cudaSuccess &&
               cudaMemcpy(d_band, band.data(), sizeof(std::uint8_t) * cells,

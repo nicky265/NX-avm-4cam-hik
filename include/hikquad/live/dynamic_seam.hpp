@@ -98,6 +98,9 @@ struct SeamBandStats {
     int rows_written = 0;
     int pixels_written = 0;
     int pixels_skipped_invalid_map = 0;
+    /// Pixels of the feather core left at the baked value because a third
+    /// camera also owns that pixel (writing the pair would break Σw==1).
+    int pixels_blocked_third_camera = 0;
     int min_col = 0;
     int max_col = -1;
 };
@@ -109,6 +112,26 @@ struct SeamWeightCheck {
     long long bad_map = 0;
     double max_sum_error = 0.0;
 };
+
+/// Pixel -> grid-cell conversion shared by every dynamic-seam quantity. The
+/// live config is in full-resolution pixels while the DP runs on a 1/grid_div
+/// grid; every conversion must go through here so the DP window, the filter
+/// clamp and the weight write cannot drift apart. (The original bug subtracted
+/// `feather/2` pixels from a cell index, collapsing a 16 px band to +-1 cell on
+/// a 1/4 grid.)
+/// `round_up` picks the conservative side: true for lengths that must not grow
+/// (the band inset), false for the hard corridor.
+int seamPxToCells(int pixels, int grid_div, bool round_up) noexcept;
+
+/// Per-row DP search window, all in grid cells. The band extent is shrunk by
+/// feather/2 px (converted to cells) and clamped to x_eq +/- corridor_px. A row
+/// with no shared support is pinned to x_eq (hard cut) and counted in
+/// `empty_rows`; a row whose window collapses is pinned to the baked seam
+/// column and counted in `pinned_rows`.
+void computeSeamRowBounds(const std::uint8_t* band, const float* x_eq, int rows, int cols,
+                          int feather_px, int corridor_px, int grid_div,
+                          std::vector<int>* low, std::vector<int>* high,
+                          int* pinned_rows = nullptr, int* empty_rows = nullptr);
 
 /// Solve one seam exactly like seam.py::_solve_single (float64, median9 + MA9 +
 /// corridor clip included). `band` is rows*cols, `x_eq` is rows (NaN allowed).

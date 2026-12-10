@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -47,9 +48,11 @@ public:
         int out_h = 0;
         int src_w = 0;
         int src_h = 0;
-        // Static per-camera weight planes (CV_32F) and their validity masks
-        // (CV_8U, 255 where the sample is usable). Owned by the caller; only
-        // read during init().
+        // Static per-camera weight planes (CV_32F) and the geometric support
+        // masks (CV_8U, 255 where that camera's LUT coordinate lands inside the
+        // source frame, i.e. mapx/mapy >= 0 and < src_w/src_h). The support --
+        // not the baked weight>0 band -- defines the dynamic corridor. Owned by
+        // the caller; only read during init().
         std::vector<cv::Mat> static_weights;
         std::vector<cv::Mat> valid_masks;
         // The engine's host mirror of the camera table and its device copy.
@@ -100,8 +103,20 @@ private:
         // has no shared coverage) and its 1/grid_div version used by the DP.
         std::vector<float> x_eq_full;
         std::vector<float> x_eq_grid;
-        // rows*cols byte mask: both cameras contribute to that grid cell.
+        // rows*cols byte mask: the maps of both cameras are valid at that grid
+        // cell (the geometric support intersection, not the baked hard cut).
         std::vector<std::uint8_t> band;
+        // First/last valid cell per grid row (-1 when the row has no shared
+        // map support). Derived from `band` at init for diagnostics only.
+        std::vector<int> support_lo;
+        std::vector<int> support_hi;
+        // Rows the corridor/feather shrank to a single column (hard cut).
+        int pinned_rows = 0;
+        // Rows with an empty support intersection (hard cut at x_eq).
+        int empty_rows = 0;
+        // Cached DP window (grid cells), computed once in init().
+        std::vector<int> row_lo;
+        std::vector<int> row_hi;
         SeamPath filtered;
         float* d_energy = nullptr;   // gw*gh
         std::uint8_t* d_band = nullptr;
@@ -116,6 +131,9 @@ private:
         int last_col = -1;
         // Previous full-resolution path (temporal clamp), NaN where unknown.
         std::vector<float> previous_full;
+        // Path actually written by the last apply(): used to restore stale
+        // feather ramps and to upload the union of the old and new rects.
+        std::vector<float> applied_full;
     };
 
     bool fail(const char* what, cudaStream_t compute);
@@ -142,6 +160,8 @@ private:
     int rows_ = 0;
     int cols_ = 0;
     int seam_count_ = 0;
+    int corridor_cells_ = 1;
+    int corridor_px_ = 0;
 
     std::vector<Seam> seams_;
     float* d_gray_ = nullptr;  // camera_count * gw * gh
@@ -194,6 +214,9 @@ private:
     float diag_sumw_max_ = 1.0F;
     SeamStageTimers timers_;
     std::vector<SeamPath> filtered_;
+    // Optional per-frame path trace (env HIKQUAD_SEAM_TRACE=<csv>): one row per
+    // (applied frame, seam, output row) so offline tools can plot the trajectory.
+    std::FILE* trace_file_ = nullptr;
 };
 
 }  // namespace hikquad::live::gpu

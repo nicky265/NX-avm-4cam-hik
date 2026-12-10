@@ -305,8 +305,12 @@ __global__ void seamGrayKernel(const CameraBuffers* __restrict__ cams, int count
     for (int i = 0; i < count; ++i) {
         const CameraBuffers& cam = cams[i];
         float value = -1.0F;
-        const float w = cam.weight[oidx];
-        if (w > 0.0F) {
+        // Sample wherever the camera's map is geometrically valid, NOT only
+        // where its blend weight is >0. The baked hard cut zeroes the losing
+        // camera's weight across the seam, so gating on the weight would leave
+        // the DP blind everywhere except the ~feather-wide baked band and the
+        // corridor could never be used.
+        {
             const ushort2 m = cam.map[oidx];
             if (m.x != kMapInvalid) {
                 const float mx = static_cast<float>(m.x) * kMapFixedScale;
