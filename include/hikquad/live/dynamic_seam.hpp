@@ -55,6 +55,34 @@ struct DynamicSeamEnergyConfig {
     int step_shift_cells = 1;
 };
 
+/// `stitch.dynamic_seam.stability{}` in the live JSON config. Three layers that
+/// turn the per-frame DP into a sticky seam. Every layer defaults to "off":
+/// `enabled==false` reproduces the historical per-frame behaviour exactly.
+struct DynamicSeamStabilityConfig {
+    /// Master switch. When false the runtime does not even copy the stability
+    /// state to the GPU, so the output is byte-identical to the old path.
+    bool enabled = false;
+    /// Slow anchor: anchor(row) = (1-alpha)*anchor(row) + alpha*voted(row) after
+    /// an accepted move. 0.02-0.05 is the useful range (larger = less sticky).
+    double anchor_alpha = 0.03;
+    /// Cost added to every DP cell: lambda_anchor*|col - anchor(row)|. This is
+    /// a prior like lambda_t, not a clamp: it biases the solve toward the
+    /// anchor without forbidding a real move.
+    double anchor_lambda = 0.10;
+    /// Dead band: a new path is accepted only when its data energy improves on
+    /// the anchor's by more than this RELATIVE fraction; otherwise the anchor
+    /// is held (the seam does not move). <= 0 disables the dead band (every
+    /// solve is accepted). 0.03 = 3%.
+    double dead_band_tau = 0.03;
+    /// Vote: median over the last K solved paths (per row, before the anchor
+    /// update). 1 = off (median of one path is that path). Even K averages the
+    /// two middle samples.
+    int vote_k = 5;
+    /// Hard clamp (full-resolution px): the applied path may not be farther
+    /// than this from the baked seam locus. <= 0 disables the clamp.
+    int anchor_px_max = 24;
+};
+
 /// `stitch.dynamic_seam{}` in the live JSON config.
 struct DynamicSeamConfig {
     bool enabled = false;
@@ -99,8 +127,61 @@ struct DynamicSeamConfig {
     /// host path above already guarantees sum w == 1, so the kernel variant is
     /// not implemented yet: the flag is parsed and reported, see TODO.
     bool normalize_guard = false;
+    DynamicSeamStabilityConfig stability;
     DynamicSeamEnergyConfig energy;
 };
+
+/// CPU state machine behind the three stability layers (one instance per seam,
+/// grid resolution). Kept independent of CUDA so the sticky semantics are
+/// unit-testable: the runtime feeds it the per-row solved path plus the data
+/// energy sampled at the solved path and at the current anchor, and it returns
+/// the path that should actually be applied this frame.
+///
+/// Per frame:
+///   1. vote   - push the solved path into the K-frame ring, take the per-row
+///               median -> V;
+///   2. dead band - accept only if (E_anchor - E_solved)/E_anchor > tau;
+///   3. anchor - on accept, anchor = (1-alpha)*anchor + alpha*V; on hold the
+///               anchor (and therefore the applied path) does not move.
+/// With `enabled==false` the applied path is the solved path (historical
+/// behaviour) and the state is left untouched.
+class SeamStabilityState {
+public:
+    /// Seed the anchor with the baked locus. Must be called before update().
+    void reset(int rows, const std::vector<float>& baked_grid);
+    bool ready() const { return rows_ > 0; }
+    int rows() const { return rows_; }
+    const std::vector<float>& anchor() const { return anchor_; }
+    /// Last path that was actually blended (the sticky value). Equal to the
+    /// anchor until the first accepted move and kept unchanged while the dead
+    /// band holds, so a held frame never snaps back to the lagging anchor.
+    const std::vector<float>& sticky() const { return sticky_; }
+    /// Frames whose solve was accepted (moved); diagnostic only.
+    int acceptedFrames() const { return accepted_frames_; }
+    int heldFrames() const { return held_frames_; }
+
+    /// `solved` is the filtered grid path; `solved_cost`/`anchor_cost` are the
+    /// per-row data energy at the solved path and at the current anchor (NaN
+    /// rows are ignored). `applied` receives the path to blend with. Returns
+    /// the relative energy improvement of the solve over the anchor.
+    double update(const DynamicSeamStabilityConfig& config, const std::vector<float>& solved,
+                  const std::vector<float>& solved_cost,
+                  const std::vector<float>& anchor_cost, std::vector<float>* applied,
+                  bool* accepted = nullptr);
+
+private:
+    int rows_ = 0;
+    std::vector<float> anchor_;
+    std::vector<float> sticky_;
+    std::vector<std::vector<float>> ring_;
+    int accepted_frames_ = 0;
+    int held_frames_ = 0;
+};
+
+/// Clamp `path` so it stays within +/- `max_dev_px` of `baked` (full-resolution
+/// px, one entry per output row). Rows where `baked` is NaN are left alone.
+void clampSeamPathDeviation(std::vector<float>* path, const std::vector<float>& baked,
+                            float max_dev_px);
 
 /// Per-seam geometry derived once from the static weights.
 struct SeamGeometry {

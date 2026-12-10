@@ -31,12 +31,13 @@
    "energy": {
     "w_color": 0.8,
     "w_grad": 0.15,
-    "w_disparity": 0.2,
+    "w_disparity": 0.0,
     "sigma_d_px": 24,
     "use_fixed_norm": true,
     "step_shift_cells": 1,
     "norm_json": "/home/a1/hik-4/avm_pipeline/20261211-0120_dynenergy_v1/seam_energy_norm.json",
-    "disp_bin": "/home/a1/hik-4/avm_pipeline/20261211-0120_dynenergy_v1/seam_disparity.bin"
+    "disp_bin": "/home/a1/hik-4/avm_pipeline/20261211-0120_dynenergy_v1/seam_disparity.bin",
+    "_note_disparity": "disabled 2026-12-11: seam_disparity.bin is constant 255 (81% cells ed_high) -> the term carried no information. Near-field avoidance will instead come from a regenerated near-mask (seam_nearmask.bin) once seamgc2 lands."
    }
   }
  },

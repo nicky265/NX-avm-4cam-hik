@@ -444,7 +444,8 @@ __global__ void seamDpKernel(const float* __restrict__ energy,
                              const int* __restrict__ row_lo,
                              const int* __restrict__ row_hi, int rows, int cols, float lambda,
                              float kappa, int corridor, const float* __restrict__ prev_path,
-                             float lambda_t, float* __restrict__ path,
+                             float lambda_t, const float* __restrict__ anchor_path,
+                             float lambda_a, float* __restrict__ path,
                              std::int8_t* __restrict__ back, int* __restrict__ parent) {
     extern __shared__ float sh[];
     float* previous = sh;         // costs of the previous row with a band
@@ -472,6 +473,10 @@ __global__ void seamDpKernel(const float* __restrict__ energy,
         // jitter into a constant-speed crawl, which is why this is a cost term.
         const float previous_path = (prev_path != nullptr) ? prev_path[row] : NAN;
         const bool has_previous = isfinite(previous_path);
+        // Anchor prior (stability layer 1): a slow EMA of the applied path,
+        // added as a soft cost, not a clamp. NaN rows skip the term.
+        const float anchor_col = (anchor_path != nullptr) ? anchor_path[row] : NAN;
+        const bool has_anchor = isfinite(anchor_col);
         __syncthreads();
         for (int i = threadIdx.x; i < count; i += blockDim.x) {
             const int col = low + i;
@@ -481,6 +486,9 @@ __global__ void seamDpKernel(const float* __restrict__ energy,
             }
             if (lambda_t > 0.0F && has_previous) {
                 value += lambda_t * fabsf(static_cast<float>(col) - previous_path);
+            }
+            if (lambda_a > 0.0F && has_anchor) {
+                value += lambda_a * fabsf(static_cast<float>(col) - anchor_col);
             }
             if (prev_count == 0) {
                 back[base + col] = 0;
@@ -548,6 +556,42 @@ __global__ void seamDpKernel(const float* __restrict__ energy,
         }
         column += static_cast<int>(back[row * cols + row_lo[row] + offset]);
         row = back_parent;
+    }
+}
+
+// Per-row data energy sampled at a path (stability layers: dead-band test and
+// anchor-cost comparison). Missing band cells / non-finite columns are NaN so
+// the host can skip them. One thread per grid row.
+__global__ void seamPathCostKernel(const float* __restrict__ energy,
+                                   const std::uint8_t* __restrict__ band, int rows, int cols,
+                                   const float* __restrict__ path,
+                                   const float* __restrict__ anchor,
+                                   float* __restrict__ cost_solved,
+                                   float* __restrict__ cost_anchor) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    cost_solved[row] = NAN;
+    cost_anchor[row] = NAN;
+    const int base = row * cols;
+    if (path != nullptr) {
+        const float value = path[row];
+        if (isfinite(value)) {
+            const int col = min(max(static_cast<int>(lrintf(value)), 0), cols - 1);
+            if (band[base + col] != 0 && isfinite(energy[base + col])) {
+                cost_solved[row] = energy[base + col];
+            }
+        }
+    }
+    if (anchor != nullptr) {
+        const float value = anchor[row];
+        if (isfinite(value)) {
+            const int col = min(max(static_cast<int>(lrintf(value)), 0), cols - 1);
+            if (band[base + col] != 0 && isfinite(energy[base + col])) {
+                cost_anchor[row] = energy[base + col];
+            }
+        }
     }
 }
 
@@ -716,8 +760,8 @@ cudaError_t launchSeamEnergy(const float* box_a, const float* box_b, const float
 cudaError_t launchSeamDp(const float* energy, const std::uint8_t* band, const float* x_eq,
                          const int* row_lo, const int* row_hi, int rows, int cols, float lambda,
                          float kappa, int corridor, const float* prev_path, float lambda_t,
-                         float* path, std::int8_t* back, int* parent,
-                         cudaStream_t stream) noexcept {
+                         const float* anchor_path, float lambda_a, float* path,
+                         std::int8_t* back, int* parent, cudaStream_t stream) noexcept {
     if (rows <= 0 || cols <= 0) {
         return cudaSuccess;
     }
@@ -725,8 +769,21 @@ cudaError_t launchSeamDp(const float* energy, const std::uint8_t* band, const fl
                                sizeof(float);
     const int block = cols < 128 ? 32 : 128;
     seamDpKernel<<<1, block, shared, stream>>>(energy, band, x_eq, row_lo, row_hi, rows, cols,
-                                               lambda, kappa, corridor, prev_path, lambda_t, path,
-                                               back, parent);
+                                               lambda, kappa, corridor, prev_path, lambda_t,
+                                               anchor_path, lambda_a, path, back, parent);
+    return cudaGetLastError();
+}
+
+cudaError_t launchSeamPathCost(const float* energy, const std::uint8_t* band, int rows, int cols,
+                               const float* path, const float* anchor, float* cost_solved,
+                               float* cost_anchor, cudaStream_t stream) noexcept {
+    if (rows <= 0 || cols <= 0) {
+        return cudaSuccess;
+    }
+    const int block = 128;
+    const int grid = (rows + block - 1) / block;
+    seamPathCostKernel<<<grid, block, 0, stream>>>(energy, band, rows, cols, path, anchor,
+                                                   cost_solved, cost_anchor);
     return cudaGetLastError();
 }
 

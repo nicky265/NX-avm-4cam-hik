@@ -642,6 +642,147 @@ std::atomic<int> g_seam_path_min{-1};
 std::atomic<int> g_seam_path_max{-1};
 }  // namespace
 
+void clampSeamPathDeviation(std::vector<float>* path, const std::vector<float>& baked,
+                            float max_dev_px) {
+    if (path == nullptr || !(max_dev_px > 0.0F)) {
+        return;
+    }
+    const std::size_t count = std::min(path->size(), baked.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        float& value = (*path)[i];
+        const float center = baked[i];
+        if (!std::isfinite(value) || !std::isfinite(center)) {
+            continue;
+        }
+        value = std::clamp(value, center - max_dev_px, center + max_dev_px);
+    }
+}
+
+void SeamStabilityState::reset(int rows, const std::vector<float>& baked_grid) {
+    rows_ = std::max(0, rows);
+    anchor_.assign(static_cast<std::size_t>(rows_), std::numeric_limits<float>::quiet_NaN());
+    sticky_.assign(static_cast<std::size_t>(rows_), std::numeric_limits<float>::quiet_NaN());
+    const std::size_t count =
+        std::min(anchor_.size(), baked_grid.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        anchor_[i] = baked_grid[i];
+        sticky_[i] = baked_grid[i];
+    }
+    ring_.clear();
+    accepted_frames_ = 0;
+    held_frames_ = 0;
+}
+
+double SeamStabilityState::update(const DynamicSeamStabilityConfig& config,
+                                  const std::vector<float>& solved,
+                                  const std::vector<float>& solved_cost,
+                                  const std::vector<float>& anchor_cost,
+                                  std::vector<float>* applied, bool* accepted) {
+    if (applied == nullptr || rows_ <= 0) {
+        return 0.0;
+    }
+    if (static_cast<int>(solved.size()) != rows_) {
+        applied->assign(solved.begin(), solved.end());
+        if (accepted != nullptr) {
+            *accepted = true;
+        }
+        return 0.0;
+    }
+    applied->assign(static_cast<std::size_t>(rows_),
+                    std::numeric_limits<float>::quiet_NaN());
+
+    // Historical behaviour: no state, no vote, no dead band.
+    if (!config.enabled) {
+        *applied = solved;
+        if (accepted != nullptr) {
+            *accepted = true;
+        }
+        return 0.0;
+    }
+
+    // 1. vote: median over the last K solves, per row.
+    const int vote_k = std::max(1, config.vote_k);
+    if (static_cast<int>(ring_.size()) >= vote_k) {
+        ring_.erase(ring_.begin());
+    }
+    ring_.push_back(solved);
+    while (static_cast<int>(ring_.size()) > vote_k) {
+        ring_.erase(ring_.begin());
+    }
+    std::vector<float> voted(static_cast<std::size_t>(rows_),
+                             std::numeric_limits<float>::quiet_NaN());
+    std::vector<float> samples;
+    samples.reserve(ring_.size());
+    for (int row = 0; row < rows_; ++row) {
+        samples.clear();
+        for (const auto& frame : ring_) {
+            const float value = frame[static_cast<std::size_t>(row)];
+            if (std::isfinite(value)) {
+                samples.push_back(value);
+            }
+        }
+        if (samples.empty()) {
+            continue;
+        }
+        std::sort(samples.begin(), samples.end());
+        const std::size_t n = samples.size();
+        voted[static_cast<std::size_t>(row)] =
+            (n % 2 == 1) ? samples[n / 2]
+                         : 0.5F * (samples[n / 2 - 1] + samples[n / 2]);
+    }
+
+    // 2. dead band: is the solved path a real improvement over the anchor?
+    double solved_sum = 0.0;
+    double anchor_sum = 0.0;
+    const std::size_t cost_count =
+        std::min(solved_cost.size(), anchor_cost.size());
+    for (std::size_t i = 0; i < cost_count; ++i) {
+        const double a = anchor_cost[i];
+        const double b = solved_cost[i];
+        if (!std::isfinite(a) || !std::isfinite(b)) {
+            continue;
+        }
+        anchor_sum += a;
+        solved_sum += b;
+    }
+    const double relative =
+        (anchor_sum > 1e-9) ? (anchor_sum - solved_sum) / anchor_sum : 0.0;
+    const bool dead_band_on = config.dead_band_tau > 0.0;
+    const bool move = !dead_band_on || relative > config.dead_band_tau;
+
+    // 3. apply / hold. A held frame keeps the last blended path (sticky), not
+    // the lagging anchor: snapping back to the anchor would itself be a jump.
+    if (move) {
+        for (int row = 0; row < rows_; ++row) {
+            const float value = voted[static_cast<std::size_t>(row)];
+            if (std::isfinite(value)) {
+                sticky_[static_cast<std::size_t>(row)] = value;
+            }
+        }
+        ++accepted_frames_;
+    } else {
+        ++held_frames_;
+    }
+    // The anchor is a slow EMA of the applied path, so it trails a real move
+    // instead of leading it.
+    const double alpha = std::clamp(config.anchor_alpha, 0.0, 1.0);
+    for (int row = 0; row < rows_; ++row) {
+        const std::size_t i = static_cast<std::size_t>(row);
+        if (!std::isfinite(sticky_[i])) {
+            continue;
+        }
+        anchor_[i] = std::isfinite(anchor_[i])
+                         ? static_cast<float>((1.0 - alpha) * anchor_[i] +
+                                              alpha * sticky_[i])
+                         : sticky_[i];
+    }
+    *applied = sticky_;
+    if (accepted != nullptr) {
+        *accepted = move;
+    }
+    return relative;
+}
+
 void publishDynamicSeamStatus(const DynamicSeamStatus& status) {
     g_seam_status_active.store(status.active, std::memory_order_relaxed);
     g_seam_residual.store(status.residual_baked_cut_px, std::memory_order_relaxed);

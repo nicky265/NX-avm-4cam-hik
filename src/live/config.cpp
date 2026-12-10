@@ -267,6 +267,24 @@ LiveConfig loadLiveConfig(const std::string& path) {
             ds.row_smooth_cells = intOr(dynamic, "row_smooth_cells", ds.row_smooth_cells);
             ds.sum_check = boolOr(dynamic, "sum_check", ds.sum_check);
             ds.normalize_guard = boolOr(dynamic, "normalize_guard", ds.normalize_guard);
+            // stitch.dynamic_seam.stability{}: the three stickiness layers
+            // (anchor EMA / dead band / K-frame median vote) plus the hard
+            // clamp. Absent block -> all off, historical behaviour.
+            const cv::FileNode stability = dynamic["stability"];
+            if (!stability.isNone()) {
+                ds.stability.enabled =
+                    boolOr(stability, "enabled", ds.stability.enabled);
+                ds.stability.anchor_alpha =
+                    numberOr(stability, "anchor_alpha", ds.stability.anchor_alpha);
+                ds.stability.anchor_lambda =
+                    numberOr(stability, "anchor_lambda", ds.stability.anchor_lambda);
+                ds.stability.dead_band_tau =
+                    numberOr(stability, "dead_band_tau", ds.stability.dead_band_tau);
+                ds.stability.vote_k =
+                    intOr(stability, "vote_k", ds.stability.vote_k);
+                ds.stability.anchor_px_max =
+                    intOr(stability, "anchor_px_max", ds.stability.anchor_px_max);
+            }
             const cv::FileNode energy = dynamic["energy"];
             if (!energy.isNone()) {
                 ds.energy.w_color = numberOr(energy, "w_color", ds.energy.w_color);
@@ -444,6 +462,20 @@ LiveConfig loadLiveConfig(const std::string& path) {
                 "stitch.dynamic_seam.energy.step_shift_cells must be 0..4");
         require(ds.row_smooth_cells >= 0 && ds.row_smooth_cells <= 64,
                 "stitch.dynamic_seam.row_smooth_cells must be 0..64");
+        const DynamicSeamStabilityConfig& st = ds.stability;
+        if (st.enabled) {
+            require(std::isfinite(st.anchor_alpha) && st.anchor_alpha > 0.0 &&
+                        st.anchor_alpha <= 1.0,
+                    "stitch.dynamic_seam.stability.anchor_alpha must be in (0,1]");
+            require(std::isfinite(st.anchor_lambda) && st.anchor_lambda >= 0.0,
+                    "stitch.dynamic_seam.stability.anchor_lambda must be >= 0");
+            require(std::isfinite(st.dead_band_tau) && st.dead_band_tau >= 0.0,
+                    "stitch.dynamic_seam.stability.dead_band_tau must be >= 0");
+            require(st.vote_k >= 1 && st.vote_k <= 31,
+                    "stitch.dynamic_seam.stability.vote_k must be 1..31");
+            require(st.anchor_px_max >= 0,
+                    "stitch.dynamic_seam.stability.anchor_px_max must be >= 0");
+        }
         if (ds.normalize_guard) {
             (void)hikquad::live::dynamicSeamWarnOnce(
                 "stitch.dynamic_seam.normalize_guard is parsed but the kernel-side "

@@ -1,0 +1,141 @@
+{
+ "_comment": "FREEZE test 2026-12-11: dynamic seam disabled on top of the dynenergy calibration, so the seam sits on the baked DP path and never moves. Purpose: isolate how much of the visible tearing is seam motion vs near-field parallax. Switch back = set stitch.dynamic_seam.enabled=true and restart.",
+ "source": "camera",
+ "camera_count": 4,
+ "calibration_dir": "/home/a1/hik-4/avm_pipeline/20261211-0120_dynenergy_v1",
+ "lut_dir": "",
+ "stitch": {
+  "backend": "gpu",
+  "out_width": 3072,
+  "out_height": 768,
+  "allow_invalid_weight_map": false,
+  "adaptive_feather": {
+   "enabled": true,
+   "motion_threshold_rel": 0.035,
+   "noise_floor_k": 3.0,
+   "hysteresis_frames": 3,
+   "alt_weight_file": "weight_motion.bin"
+  },
+  "dynamic_seam": {
+   "enabled": false,
+   "grid_div": 4,
+   "corridor_px": 192,
+   "feather_px": 16,
+   "interval_frames": 1,
+   "delay_frames": 1,
+   "lambda": 0.2,
+   "kappa": 0.05,
+   "max_step_px": 10.0,
+   "lambda_t": 0.1,
+   "row_smooth_cells": 2,
+   "energy": {
+    "w_color": 0.8,
+    "w_grad": 0.15,
+    "w_disparity": 0.0,
+    "sigma_d_px": 24,
+    "use_fixed_norm": true,
+    "step_shift_cells": 1,
+    "norm_json": "/home/a1/hik-4/avm_pipeline/20261211-0120_dynenergy_v1/seam_energy_norm.json",
+    "disp_bin": "/home/a1/hik-4/avm_pipeline/20261211-0120_dynenergy_v1/seam_disparity.bin",
+    "_note_disparity": "disabled 2026-12-11: seam_disparity.bin is constant 255 (81% cells ed_high) -> the term carried no information. Near-field avoidance will instead come from a regenerated near-mask (seam_nearmask.bin) once seamgc2 lands."
+   }
+  }
+ },
+ "camera": {
+  "count": 4,
+  "serials": [
+   "DB3391027",
+   "DB3391030",
+   "DB3391045",
+   "DB3391073"
+  ],
+  "width": 1840,
+  "height": 1840,
+  "fps": 10.0,
+  "device_tick_hz": 1000000000.0,
+  "pixel_format": "BayerRG8",
+  "adc_bits": "Bits_12",
+  "exposure_us": 15000.0,
+  "gain_db": 15.0,
+  "software_trigger": false,
+  "device_order": "usb_port",
+  "image_node_num": 8,
+  "usb_transfer_ways": 8,
+  "usb_transfer_size": 1048576,
+  "grab_timeout_ms": 3000,
+  "grab_strategy": "OldestFirst",
+  "offset_x": 616,
+  "offset_y": 104
+ },
+ "replay": {
+  "dir": "/home/a1/hik-4/avm_pipeline/20261209-1230_feather_v1/replay_1840",
+  "mode": "auto",
+  "loop": true,
+  "realtime": true,
+  "fps": 10.0,
+  "device_tick_hz": 1000000000.0
+ },
+ "gpu": {
+  "enabled": true,
+  "device_id": 0,
+  "use_pinned_host": true,
+  "streams": 1
+ },
+ "display": {
+  "backend": "mjpeg",
+  "out_path": "output/stitch-avm-dynenergy/panorama.png",
+  "jpeg_quality": 80,
+  "jpeg_backend": "nvjpeg",
+  "jpeg_subsampling": "420",
+  "port": 8080,
+  "bitrate_bps": 6000000
+ },
+ "stats": {
+  "enabled": true,
+  "window": 300,
+  "csv_path": "",
+  "status_port": 0
+ },
+ "sync": {
+  "max_skew_ms": 150.0,
+  "max_age_ms": 900.0
+ },
+ "auto_exposure": {
+  "enabled": true,
+  "mode": "oneshot",
+  "master_index": 0,
+  "target_luma": 90.0,
+  "exposure_min_us": 2000.0,
+  "exposure_max_us": 25000.0,
+  "gain_min_db": 0.0,
+  "gain_max_db": 23.5,
+  "update_interval_ms": 1500,
+  "kp": 0.35,
+  "ki": 0.05,
+  "saturation_limit": 0.09,
+  "max_step_ev": 0.5,
+  "sleep_band": 0.05,
+  "wake_band": 0.15,
+  "sleep_updates": 3,
+  "downsample": 8,
+  "per_camera_offset_db": [
+   0.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  "csv_path": "",
+  "motion_aware": {
+   "enabled": false,
+   "exposure_max_us_motion": 15000.0,
+   "recover_frames": 20,
+   "motion_threshold": 3.0
+  },
+  "rerun_on_sustained_saturation": {
+   "enabled": false,
+   "frac": 0.05,
+   "seconds": 5.0,
+   "max_reruns": 3
+  }
+ }
+}

@@ -162,8 +162,15 @@ cudaError_t launchSeamEnergy(const float* box_a, const float* box_b, const float
 cudaError_t launchSeamDp(const float* energy, const std::uint8_t* band, const float* x_eq,
                          const int* row_lo, const int* row_hi, int rows, int cols, float lambda,
                          float kappa, int corridor, const float* prev_path, float lambda_t,
-                         float* path, std::int8_t* back, int* parent,
-                         cudaStream_t stream) noexcept;
+                         const float* anchor_path, float lambda_a, float* path,
+                         std::int8_t* back, int* parent, cudaStream_t stream) noexcept;
+
+/// Stability layers: per-row data energy at `path` and at `anchor_path` (both
+/// grid columns, NaN allowed). Used by the dead-band accept test; the two
+/// arrays are `rows` floats each. Cheap (one thread per row, no DP).
+cudaError_t launchSeamPathCost(const float* energy, const std::uint8_t* band, int rows, int cols,
+                               const float* path, const float* anchor, float* cost_solved,
+                               float* cost_anchor, cudaStream_t stream) noexcept;
 
 /// Single-frame variant without the temporal prior (prev_path == null): the GPU
 /// test hook solves one synthetic frame and has no previous path to anchor to.
@@ -172,7 +179,7 @@ inline cudaError_t launchSeamDp(const float* energy, const std::uint8_t* band, c
                                 float lambda, float kappa, int corridor, float* path,
                                 std::int8_t* back, int* parent, cudaStream_t stream) noexcept {
     return launchSeamDp(energy, band, x_eq, row_lo, row_hi, rows, cols, lambda, kappa, corridor,
-                        nullptr, 0.0F, path, back, parent, stream);
+                        nullptr, 0.0F, nullptr, 0.0F, path, back, parent, stream);
 }
 
 }  // namespace hikquad::live::gpu

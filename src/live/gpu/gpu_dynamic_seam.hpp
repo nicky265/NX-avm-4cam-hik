@@ -149,6 +149,15 @@ private:
         // temporal DP prior lambda_t*|col - d_prev[row]|. Seeded with x_eq_grid
         // so the first frame is anchored to the baked locus.
         float* d_prev = nullptr;
+        // Stability layers (stitch.dynamic_seam.stability{}): slow anchor path
+        // for the DP prior, and per-row data energy at the solved path / at
+        // that anchor for the dead-band accept test. Null when disabled.
+        float* d_anchor = nullptr;
+        float* d_cost_solved = nullptr;
+        float* d_cost_anchor = nullptr;
+        std::vector<float> applied_grid;  // final grid path actually blended
+        std::vector<float> cost_solved;
+        std::vector<float> cost_anchor;
         // Last applied union band per output row (-1 = no band): restore writes
         // the static weights back over exactly these columns, and the upload
         // covers the union of this and last frame's range.
@@ -250,6 +259,7 @@ private:
     long long diag_residual_unsupported_px_ = 0;
     SeamStageTimers timers_;
     std::vector<SeamPath> filtered_;
+    std::vector<SeamStabilityState> stability_;
     // Optional per-frame path trace (env HIKQUAD_SEAM_TRACE=<csv>): one row per
     // (applied frame, seam, output row) so offline tools can plot the trajectory.
     std::FILE* trace_file_ = nullptr;

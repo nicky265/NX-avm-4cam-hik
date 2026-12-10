@@ -254,6 +254,8 @@ bool DynamicSeamRuntime::init(const Params& params) {
     rows_ = gh_;
     cols_ = gw_;
     seam_count_ = static_cast<int>(pairs.size());
+    stability_.clear();
+    stability_.resize(static_cast<std::size_t>(seam_count_));
 
     // Static base copies: the weight synthesis always restarts from these.
     static_host_.assign(static_cast<std::size_t>(camera_count_), cv::Mat());
@@ -622,6 +624,29 @@ bool DynamicSeamRuntime::init(const Params& params) {
             releaseDevice();
             return false;
         }
+        if (cfg_.stability.enabled) {
+            seam.applied_grid.assign(static_cast<std::size_t>(rows_), kNaN);
+            seam.cost_solved.assign(static_cast<std::size_t>(rows_), kNaN);
+            seam.cost_anchor.assign(static_cast<std::size_t>(rows_), kNaN);
+            stability_[static_cast<std::size_t>(&seam - seams_.data())].reset(rows_,
+                                                                             seam.x_eq_grid);
+            if (!cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_anchor),
+                                   sizeof(float) * static_cast<std::size_t>(rows_)),
+                        "cudaMalloc(seam anchor)", true) ||
+                !cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_cost_solved),
+                                   sizeof(float) * static_cast<std::size_t>(rows_)),
+                        "cudaMalloc(seam cost solved)", true) ||
+                !cudaOk(cudaMalloc(reinterpret_cast<void**>(&seam.d_cost_anchor),
+                                   sizeof(float) * static_cast<std::size_t>(rows_)),
+                        "cudaMalloc(seam cost anchor)", true) ||
+                !cudaOk(cudaMemcpy(seam.d_anchor, seam.x_eq_grid.data(),
+                                   sizeof(float) * static_cast<std::size_t>(rows_),
+                                   cudaMemcpyHostToDevice),
+                        "cudaMemcpy(seam anchor)", true)) {
+                releaseDevice();
+                return false;
+            }
+        }
         // Band and x_eq never change after init; the per-row search window was
         // derived above so the DP only walks ~corridor cells per row.
         if (!cudaOk(cudaMemcpy(seam.d_band, seam.band.data(), sizeof(std::uint8_t) * cells,
@@ -840,6 +865,15 @@ void DynamicSeamRuntime::releaseDevice() {
         if (seam.d_prev != nullptr) {
             (void)cudaFree(seam.d_prev);
         }
+        if (seam.d_anchor != nullptr) {
+            (void)cudaFree(seam.d_anchor);
+        }
+        if (seam.d_cost_solved != nullptr) {
+            (void)cudaFree(seam.d_cost_solved);
+        }
+        if (seam.d_cost_anchor != nullptr) {
+            (void)cudaFree(seam.d_cost_anchor);
+        }
         seam.d_energy = nullptr;
         seam.d_band = nullptr;
         seam.d_x_eq = nullptr;
@@ -850,6 +884,9 @@ void DynamicSeamRuntime::releaseDevice() {
         seam.d_row_hi = nullptr;
         seam.d_disp = nullptr;
         seam.d_prev = nullptr;
+        seam.d_anchor = nullptr;
+        seam.d_cost_solved = nullptr;
+        seam.d_cost_anchor = nullptr;
     }
     if (d_box_ != nullptr) {
         (void)cudaFree(d_box_);
@@ -1018,14 +1055,29 @@ void DynamicSeamRuntime::afterImages(int frame_index, cudaStream_t compute,
             (void)fail("seam path reset failed", compute);
             return;
         }
+        const bool stability_on = cfg_.stability.enabled;
         if (!cudaOk(launchSeamDp(seam.d_energy, seam.d_band, seam.d_x_eq, seam.d_row_lo,
                                  seam.d_row_hi, rows_, cols_, static_cast<float>(cfg_.lambda),
                                  static_cast<float>(cfg_.kappa), corridor_cells_, seam.d_prev,
-                                 static_cast<float>(cfg_.lambda_t), seam.d_path, seam.d_back,
-                                 seam.d_parent, seam_stream_),
+                                 static_cast<float>(cfg_.lambda_t),
+                                 stability_on ? seam.d_anchor : nullptr,
+                                 stability_on ? static_cast<float>(cfg_.stability.anchor_lambda)
+                                              : 0.0F,
+                                 seam.d_path, seam.d_back, seam.d_parent, seam_stream_),
                     "seam DP kernel", true)) {
             (void)fail("seam DP kernel failed", compute);
             return;
+        }
+        if (stability_on) {
+            // Per-row data energy at the freshly solved path and at the current
+            // anchor; the dead-band test compares the sums on the host.
+            if (!cudaOk(launchSeamPathCost(seam.d_energy, seam.d_band, rows_, cols_, seam.d_path,
+                                           seam.d_anchor, seam.d_cost_solved,
+                                           seam.d_cost_anchor, seam_stream_),
+                        "seam path cost kernel", true)) {
+                (void)fail("seam path cost kernel failed", compute);
+                return;
+            }
         }
         if (!cudaOk(cudaMemcpyAsync(h_path_ptr_ + static_cast<std::size_t>(k) * rows_,
                                     seam.d_path, path_bytes, cudaMemcpyDeviceToHost,
@@ -1090,6 +1142,36 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
                        cfg_.row_smooth_cells);
         filtered.missing_rows = 0;
         int finite = 0;
+        // ---- stability layers (anchor / dead band / vote) ------------------
+        // Applied to the filtered grid path right after the solve. With the
+        // master switch off this block is a no-op and the historical path is
+        // blended unchanged.
+        if (cfg_.stability.enabled) {
+            if (!cudaOk(cudaMemcpy(seam.cost_solved.data(), seam.d_cost_solved,
+                                   sizeof(float) * static_cast<std::size_t>(rows_),
+                                   cudaMemcpyDeviceToHost),
+                        "seam cost solved read-back", true) ||
+                !cudaOk(cudaMemcpy(seam.cost_anchor.data(), seam.d_cost_anchor,
+                                   sizeof(float) * static_cast<std::size_t>(rows_),
+                                   cudaMemcpyDeviceToHost),
+                        "seam cost anchor read-back", true)) {
+                return fail("stability cost read-back failed", compute);
+            }
+            std::vector<float> applied;
+            (void)stability_[static_cast<std::size_t>(k)].update(
+                cfg_.stability, filtered.path, seam.cost_solved, seam.cost_anchor, &applied);
+            // Hard clamp relative to the baked locus before anything downstream
+            // sees the path (grid space, so the full-res clamp below is the
+            // authoritative one; this keeps the trace/grid prior consistent).
+            if (cfg_.stability.anchor_px_max > 0) {
+                const float max_cells =
+                    static_cast<float>(cfg_.stability.anchor_px_max) /
+                    static_cast<float>(std::max(1, grid_div_));
+                clampSeamPathDeviation(&applied, seam.x_eq_grid, max_cells);
+            }
+            filtered.path = applied;
+            seam.applied_grid = applied;
+        }
         for (float value : filtered.path) {
             if (!std::isfinite(value)) {
                 ++filtered.missing_rows;
@@ -1139,6 +1221,21 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
                 if (std::isfinite(cur) && std::isfinite(next)) {
                     cur = std::clamp(cur, next - limit, next + limit);
                 }
+            }
+        }
+        // Full-resolution hard clamp (authoritative): the blended path may not
+        // be farther than anchor_px_max from the baked seam locus.
+        if (cfg_.stability.enabled && cfg_.stability.anchor_px_max > 0) {
+            clampSeamPathDeviation(
+                &full, seam.x_eq_full,
+                static_cast<float>(cfg_.stability.anchor_px_max));
+        }
+        if (cfg_.stability.enabled) {
+            // The next frame's temporal step clamp must use the path that was
+            // actually blended, after the row clamp and the hard clamp.
+            for (int y = 0; y < out_h_; ++y) {
+                seam.previous_full[static_cast<std::size_t>(y)] =
+                    full[static_cast<std::size_t>(y)];
             }
         }
         (void)static_cast<int>(finite);

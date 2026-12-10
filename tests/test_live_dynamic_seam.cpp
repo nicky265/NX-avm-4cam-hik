@@ -36,6 +36,9 @@
 
 namespace fs = std::filesystem;
 using hikquad::live::DynamicSeamConfig;
+using hikquad::live::DynamicSeamStabilityConfig;
+using hikquad::live::SeamStabilityState;
+using hikquad::live::clampSeamPathDeviation;
 using hikquad::live::SeamBandStats;
 using hikquad::live::SeamPath;
 using hikquad::live::SeamWeightCheck;
@@ -792,6 +795,128 @@ void runEngineChecks() {
               "dynamic_seam without a usable seam changed the output (fallback broken)");
 }
 
+
+// ---------------------------------------------------------------- stability
+// Three layers: anchor EMA, dead-band acceptance, K-frame median vote, plus the
+// hard clamp. These are pure CPU semantics, so they are checked without CUDA.
+void runStabilityChecks() {
+    const std::vector<float> baked{10.0F, 10.0F, 10.0F, 10.0F};
+    const std::vector<float> anchor_cost{10.0F, 10.0F, 10.0F, 10.0F};
+
+    // Disabled: the solved path passes through untouched, no state kept.
+    {
+        SeamStabilityState state;
+        state.reset(4, baked);
+        DynamicSeamStabilityConfig cfg;  // enabled == false
+        std::vector<float> applied;
+        std::vector<float> solved{3.0F, 4.0F, 5.0F, 6.0F};
+        std::vector<float> solved_cost{1.0F, 1.0F, 1.0F, 1.0F};
+        state.update(cfg, solved, solved_cost, anchor_cost, &applied);
+        CHECK(applied == solved);
+        CHECK(state.anchor() == baked);
+    }
+
+    // Anchor EMA + dead band accept: a 10% energy win moves and the anchor
+    // follows at alpha. A second frame with no win holds the anchor.
+    {
+        SeamStabilityState state;
+        state.reset(4, baked);
+        DynamicSeamStabilityConfig cfg;
+        cfg.enabled = true;
+        cfg.anchor_alpha = 0.5;
+        cfg.dead_band_tau = 0.03;
+        cfg.vote_k = 1;
+        std::vector<float> applied;
+        std::vector<float> solved{14.0F, 14.0F, 14.0F, 14.0F};
+        std::vector<float> solved_cost{5.0F, 5.0F, 5.0F, 5.0F};  // 50% win
+        const double gain = state.update(cfg, solved, solved_cost, anchor_cost, &applied);
+        CHECK(gain > 0.45 && gain < 0.55);
+        CHECK(applied == solved);
+        for (float value : state.anchor()) {
+            CHECK_MSG(std::fabs(value - 12.0F) < 1e-6F, "anchor EMA must be 12");
+        }
+        // No improvement -> hold the anchor, not the solved path.
+        std::vector<float> noisy{12.5F, 12.5F, 12.5F, 12.5F};
+        std::vector<float> worse_cost{9.9F, 9.9F, 9.9F, 9.9F};
+        bool accepted = true;
+        const std::vector<float> anchor_now{10.0F, 10.0F, 10.0F, 10.0F};
+        const double held = state.update(cfg, noisy, worse_cost, anchor_now, &applied, &accepted);
+        CHECK(!accepted);
+        CHECK(held < cfg.dead_band_tau);
+        for (float value : applied) {
+            CHECK_MSG(std::fabs(value - 14.0F) < 1e-6F,
+                      "dead band must hold the last applied path, not snap to the anchor");
+        }
+        // The anchor is the EMA of the *final* path (which stayed at 14), not
+        // of the rejected solve, so it keeps trailing toward the held path.
+        for (float value : state.anchor()) {
+            CHECK_MSG(std::fabs(value - 13.0F) < 1e-6F,
+                      "a held frame must keep the anchor on the final-path EMA");
+        }
+    }
+
+    // Vote: K=3, alpha=1. Two old samples + one outlier -> median keeps 10.
+    {
+        SeamStabilityState state;
+        state.reset(1, {10.0F});
+        DynamicSeamStabilityConfig cfg;
+        cfg.enabled = true;
+        cfg.anchor_alpha = 1.0;
+        cfg.dead_band_tau = 0.0;  // always accept
+        cfg.vote_k = 3;
+        std::vector<float> applied;
+        std::vector<float> cost{1.0F};
+        state.update(cfg, {10.0F}, cost, cost, &applied);
+        state.update(cfg, {10.0F}, cost, cost, &applied);
+        state.update(cfg, {14.0F}, cost, cost, &applied);
+        CHECK_MSG(std::fabs(applied[0] - 10.0F) < 1e-6F,
+                  "one outlier in three frames must not move the median path");
+        state.update(cfg, {14.0F}, cost, cost, &applied);
+        state.update(cfg, {14.0F}, cost, cost, &applied);
+        CHECK_MSG(std::fabs(applied[0] - 14.0F) < 1e-6F,
+                  "a sustained move must pass the vote within K frames");
+    }
+
+    // Responsiveness: a sustained 12 px move must land within 15 frames even
+    // with the K-frame median vote held on (acceptance criterion).
+    {
+        SeamStabilityState state;
+        state.reset(1, {10.0F});
+        DynamicSeamStabilityConfig cfg;
+        cfg.enabled = true;
+        cfg.anchor_alpha = 0.03;
+        cfg.dead_band_tau = 0.03;
+        cfg.vote_k = 5;
+        std::vector<float> applied;
+        std::vector<float> cheap{1.0F};
+        std::vector<float> pricey{10.0F};
+        for (int i = 0; i < 5; ++i) {
+            state.update(cfg, {10.0F}, cheap, cheap, &applied);
+        }
+        int settle = -1;
+        for (int i = 0; i < 30; ++i) {
+            state.update(cfg, {22.0F}, cheap, pricey, &applied);
+            if (settle < 0 && std::fabs(applied[0] - 22.0F) < 0.5F) {
+                settle = i + 1;
+            }
+        }
+        std::printf("  vote settle frames after a 12 px move: %d\n", settle);
+        CHECK_MSG(settle > 0 && settle <= 15,
+                  "a real move must settle within 15 frames (K=5 vote)");
+    }
+
+    // Hard clamp: never farther than anchor_px_max from the baked locus.
+    {
+        std::vector<float> path{0.0F, 10.0F, 100.0F, kNaN};
+        const std::vector<float> baked_path{0.0F, 10.0F, 0.0F, 50.0F};
+        clampSeamPathDeviation(&path, baked_path, 5.0F);
+        CHECK(path[0] == 0.0F);
+        CHECK(path[1] == 10.0F);
+        CHECK(path[2] == 5.0F);
+        CHECK(std::isnan(path[3]));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -801,6 +926,7 @@ int main() {
         runWeightChecks();
         runUnionChecks();
         runEngineChecks();
+        runStabilityChecks();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << "\n";
         return 1;
