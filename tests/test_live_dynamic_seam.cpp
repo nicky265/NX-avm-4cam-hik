@@ -523,6 +523,98 @@ void runWeightChecks() {
               "a vanished seam did not keep the static weights");
 }
 
+// ------------------------------------------------ baked-cut union + row clamp
+void runUnionChecks() {
+    std::printf("baked-cut union rewrite\n");
+    constexpr int kW = 160;
+    constexpr int kH = 12;
+    constexpr int kFeather = 16;
+    constexpr int kBakedCut = 50;  // baked 0.5 crossing, 16 px ramp
+    constexpr float kNewPath = 110.0F;
+
+    std::vector<cv::Mat> base(2);
+    std::vector<cv::Mat> masks(2);
+    for (int camera = 0; camera < 2; ++camera) {
+        base[static_cast<std::size_t>(camera)] = cv::Mat(kH, kW, CV_32F);
+        masks[static_cast<std::size_t>(camera)] = cv::Mat(kH, kW, CV_8U, cv::Scalar(255));
+        for (int y = 0; y < kH; ++y) {
+            for (int x = 0; x < kW; ++x) {
+                const float t = std::clamp(
+                    (static_cast<float>(x) - (kBakedCut - kFeather / 2)) / kFeather, 0.0F,
+                    1.0F);
+                base[static_cast<std::size_t>(camera)].at<float>(y, x) =
+                    camera == 0 ? 1.0F - t : t;
+            }
+        }
+    }
+    std::vector<cv::Mat> live = base;
+    std::vector<float> path(static_cast<std::size_t>(kH), kNewPath);
+    std::vector<int> cut_lo(static_cast<std::size_t>(kH), kBakedCut);
+    std::vector<int> cut_hi(static_cast<std::size_t>(kH), kBakedCut);
+    const SeamBandStats stats = applySeamBandWeights(&live, masks, base, 0, 1, path, kFeather,
+                                                     cut_lo.data(), cut_hi.data());
+    CHECK_MSG(stats.pixels_written > 0, "union rewrite touched no pixels");
+
+    double max_sum_error = 0.0;
+    int baked_blend_left = 0;
+    int new_ramp = 0;
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const float a = live[0].at<float>(y, x);
+            const float b = live[1].at<float>(y, x);
+            max_sum_error = std::max(max_sum_error, std::abs(static_cast<double>(a + b) - 1.0));
+            // Baked ramp columns are all outside the new feather band: they
+            // must be pure 0/1 now (the old 16 px blend is flattened).
+            if (x >= kBakedCut - kFeather / 2 && x <= kBakedCut + kFeather / 2 &&
+                std::abs(static_cast<float>(x) - kNewPath) > kFeather / 2 + 4) {
+                if ((a > 1e-4F && a < 1.0F - 1e-4F)) {
+                    ++baked_blend_left;
+                }
+            }
+            if (std::abs(static_cast<float>(x) - kNewPath) <= kFeather / 2 &&
+                a > 1e-4F && a < 1.0F - 1e-4F) {
+                ++new_ramp;
+            }
+        }
+    }
+    std::printf("  sum(w) max error %.3e, baked blend pixels left=%d, new ramp pixels=%d\n",
+                max_sum_error, baked_blend_left, new_ramp);
+    CHECK_MSG(max_sum_error < 1e-4, "union rewrite breaks sum(w)==1");
+    CHECK_MSG(baked_blend_left == 0, "baked feather blend survived the union rewrite");
+    CHECK_MSG(new_ramp > 0, "union rewrite removed the new path feather");
+    const SeamWeightCheck good =
+        checkSeamWeights(live, masks, base, 0, 1, path, kFeather);
+    CHECK_MSG(good.ok, "checkSeamWeights rejects the union rewrite");
+
+    // Row clamp: a sharp band step must be limited to row_smooth_cells cells.
+    std::printf("row-direction clamp\n");
+    constexpr int kRows = 48;
+    constexpr int kCols = 128;
+    std::vector<float> raw(static_cast<std::size_t>(kRows), 40.0F);
+    for (int y = 24; y < kRows; ++y) {
+        raw[static_cast<std::size_t>(y)] = 80.0F;
+    }
+    std::vector<float> xeq(static_cast<std::size_t>(kRows), 60.0F);
+    std::vector<float> clamped;
+    hikquad::live::filterSeamPath(raw.data(), kRows, kCols, xeq.data(), 60, &clamped, 2);
+    float max_jump = 0.0F;
+    for (int y = 1; y < kRows; ++y) {
+        max_jump = std::max(max_jump, std::fabs(clamped[static_cast<std::size_t>(y)] -
+                                                clamped[static_cast<std::size_t>(y - 1)]));
+    }
+    std::printf("  max adjacent row jump %.3f cells (limit 2)\n", max_jump);
+    CHECK_MSG(max_jump <= 2.0F + 1e-4F, "row_smooth_cells did not clamp the path");
+
+    std::vector<float> unclamped;
+    hikquad::live::filterSeamPath(raw.data(), kRows, kCols, xeq.data(), 60, &unclamped, 0);
+    float raw_jump = 0.0F;
+    for (int y = 1; y < kRows; ++y) {
+        raw_jump = std::max(raw_jump, std::fabs(unclamped[static_cast<std::size_t>(y)] -
+                                                unclamped[static_cast<std::size_t>(y - 1)]));
+    }
+    CHECK_MSG(raw_jump > 2.0F, "row clamp test input does not exercise the clamp");
+}
+
 // ---------------------------------------------------------------- gameplay
 constexpr int kSrcW = 128;
 constexpr int kSrcH = 64;
@@ -707,6 +799,7 @@ int main() {
         runConversionChecks();
         runSolverChecks();
         runWeightChecks();
+        runUnionChecks();
         runEngineChecks();
     } catch (const std::exception& e) {
         std::cerr << "FAILED: " << e.what() << "\n";

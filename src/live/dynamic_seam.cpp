@@ -5,6 +5,7 @@
 #include "hikquad/live/dynamic_seam.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -120,7 +121,7 @@ void computeSeamRowBounds(const std::uint8_t* band, const float* x_eq, int rows,
 }
 
 void filterSeamPath(const float* raw_path, int rows, int cols, const float* x_eq, int corridor,
-                    std::vector<float>* path) {
+                    std::vector<float>* path, int row_smooth_cells) {
     path->assign(static_cast<std::size_t>(rows), std::numeric_limits<float>::quiet_NaN());
     if (rows <= 0 || cols <= 0 || raw_path == nullptr) {
         return;
@@ -194,6 +195,27 @@ void filterSeamPath(const float* raw_path, int rows, int cols, const float* x_eq
             std::clamp(value, 0.0F, static_cast<float>(cols - 1));
         sum += smoothed[static_cast<std::size_t>(std::clamp(row + half + 1, 0, rows - 1))];
         sum -= smoothed[static_cast<std::size_t>(std::clamp(row - half, 0, rows - 1))];
+    }
+
+    // Row-direction Lipschitz clamp (stitch.dynamic_seam.row_smooth_cells):
+    // the median9 + MA9 smooth out single-row spikes but a band that changes
+    // width abruptly can still produce a staircase path, which reads on site as
+    // "many seams in one region". Limiting |path[r]-path[r-1]| to N cells turns
+    // that into at most N*grid_div output px per band row (2 px per output row
+    // at the default grid_div=4 / N=2). A forward then backward pass makes the
+    // clamp hold in both directions.
+    if (row_smooth_cells > 0) {
+        const float limit = static_cast<float>(row_smooth_cells);
+        for (int row = 1; row < rows; ++row) {
+            const float previous = averaged[static_cast<std::size_t>(row - 1)];
+            averaged[static_cast<std::size_t>(row)] = std::clamp(
+                averaged[static_cast<std::size_t>(row)], previous - limit, previous + limit);
+        }
+        for (int row = rows - 2; row >= 0; --row) {
+            const float next = averaged[static_cast<std::size_t>(row + 1)];
+            averaged[static_cast<std::size_t>(row)] = std::clamp(
+                averaged[static_cast<std::size_t>(row)], next - limit, next + limit);
+        }
     }
 
     for (int row = 0; row < rows; ++row) {
@@ -377,11 +399,30 @@ SeamPath solveSeamPathCpu(const std::vector<float>& energy,
     return result;
 }
 
+void seamBandUnion(int path_first, int path_last, int baked_lo, int baked_hi,
+                   int feather_px, int slack, int width, int* first, int* last) {
+    if (feather_px < 2) {
+        feather_px = 2;
+    }
+    const int half = feather_px / 2;
+    int out_first = path_first;
+    int out_last = path_last;
+    if (baked_lo >= 0) {
+        out_first = std::min(out_first, baked_lo - half - slack);
+        out_last = std::max(out_last, baked_hi + half + slack);
+    }
+    out_first = std::max(0, out_first);
+    out_last = std::min(std::max(0, width - 1), out_last);
+    *first = out_first;
+    *last = out_last;
+}
+
 SeamBandStats applySeamBandWeights(std::vector<cv::Mat>* weights,
                                    const std::vector<cv::Mat>& valid_masks,
                                    const std::vector<cv::Mat>& static_weights, int camera_a,
                                    int camera_b, const std::vector<float>& path_full,
-                                   int feather_px) {
+                                   int feather_px, const int* baked_cut_lo,
+                                   const int* baked_cut_hi) {
     SeamBandStats stats;
     if (weights == nullptr || camera_a < 0 || camera_b < 0 ||
         static_cast<std::size_t>(camera_a) >= weights->size() ||
@@ -401,21 +442,41 @@ SeamBandStats applySeamBandWeights(std::vector<cv::Mat>* weights,
     const cv::Mat& valid_b = valid_masks[static_cast<std::size_t>(camera_b)];
     const cv::Mat& base_a = static_weights[static_cast<std::size_t>(camera_a)];
     const cv::Mat& base_b = static_weights[static_cast<std::size_t>(camera_b)];
-    // Any camera other than the pair is baked in place; writing 1-t/t on top of
-    // a pixel a third camera already owns would make the canvas sum to >1.
-    std::vector<std::size_t> others;
-    others.reserve(static_weights.size());
-    for (std::size_t camera = 0; camera < static_weights.size(); ++camera) {
-        if (camera != static_cast<std::size_t>(camera_a) &&
-            camera != static_cast<std::size_t>(camera_b) &&
-            static_weights[camera].size() == base_a.size()) {
-            others.push_back(camera);
-        }
-    }
     const int height = std::min(weight_a.rows, static_cast<int>(path_full.size()));
     const int width = weight_a.cols;
     const int slack = 4;
     const float feather = static_cast<float>(feather_px);
+
+    // Baked cut per row: min/max column where the static cam_a weight crosses
+    // 0.5 (possibly several times on a row with a third camera in between).
+    // Derived here only for callers that do not pass the precomputed arrays
+    // (tests, tools); the live runtime caches them at init.
+    std::vector<int> cut_lo_local;
+    std::vector<int> cut_hi_local;
+    const int* cut_lo = baked_cut_lo;
+    const int* cut_hi = baked_cut_hi;
+    if (cut_lo == nullptr || cut_hi == nullptr) {
+        cut_lo_local.assign(static_cast<std::size_t>(height), -1);
+        cut_hi_local.assign(static_cast<std::size_t>(height), -1);
+        for (int row = 0; row < height; ++row) {
+            const float* row_base_a = base_a.ptr<float>(row);
+            int lo = -1;
+            int hi = -1;
+            for (int col = 1; col < width; ++col) {
+                if (row_base_a[col - 1] >= 0.5F && row_base_a[col] < 0.5F) {
+                    if (lo < 0) {
+                        lo = col;
+                    }
+                    hi = col;
+                }
+            }
+            cut_lo_local[static_cast<std::size_t>(row)] = lo;
+            cut_hi_local[static_cast<std::size_t>(row)] = hi;
+        }
+        cut_lo = cut_lo_local.data();
+        cut_hi = cut_hi_local.data();
+    }
+
     stats.min_col = width;
     stats.max_col = -1;
 
@@ -425,44 +486,82 @@ SeamBandStats applySeamBandWeights(std::vector<cv::Mat>* weights,
             continue;
         }
         const float left = seam - feather / 2.0F;
-        const float right = seam + feather / 2.0F;
-        const int first = std::max(0, static_cast<int>(std::floor(left)) - slack);
-        const int last = std::min(width - 1, static_cast<int>(std::ceil(right)) + slack);
+        const int first_path = std::max(0, static_cast<int>(std::floor(left)) - slack);
+        const int last_path =
+            std::min(width - 1, static_cast<int>(std::ceil(seam + feather / 2.0F)) + slack);
+        // Union with the baked cut band: the old baked feather ramp has to be
+        // inside the rewrite or it survives as a second edge next to the new
+        // one. Extending by feather/2+slack also guarantees the plateau meets
+        // the pure 0/1 static weights at the union border (no hard step).
+        const int baked_lo = cut_lo != nullptr ? cut_lo[row] : -1;
+        const int baked_hi = cut_hi != nullptr ? cut_hi[row] : -1;
+        int first = first_path;
+        int last = last_path;
+        seamBandUnion(first_path, last_path, baked_lo, baked_hi, feather_px, slack, width,
+                      &first, &last);
         const std::uint8_t* allow_a = valid_a.ptr<std::uint8_t>(row);
         const std::uint8_t* allow_b = valid_b.ptr<std::uint8_t>(row);
         float* row_a = weight_a.ptr<float>(row);
         float* row_b = weight_b.ptr<float>(row);
         const float* base_row_a = base_a.ptr<float>(row);
         const float* base_row_b = base_b.ptr<float>(row);
+        // The baked planes sum to exactly 1, so a pair sum below 1 means a third
+        // camera owns part of this pixel and the rewrite must not touch it.
+        // (Cheaper than testing each other camera, and exact for unit-sum base.)
+        // Fast path: in the common case every column of the union belongs to the
+        // pair and both maps are valid; the profile is then three plain runs and
+        // the compiler can vectorise it (the old code paid a divide per pixel).
+        bool fast = true;
+        for (int col = first; col <= last; ++col) {
+            if (allow_a[col] == 0 || allow_b[col] == 0 ||
+                base_row_a[col] + base_row_b[col] < 1.0F - 1e-6F) {
+                fast = false;
+                break;
+            }
+        }
+        const int ramp_begin = static_cast<int>(std::ceil(left));
+        const int ramp_end = ramp_begin + feather_px;
+        const float inv_feather = 1.0F / feather;
+        if (fast) {
+            const int flat_hi = std::min(last, ramp_begin - 1);
+            for (int col = first; col <= flat_hi; ++col) {
+                row_a[col] = 1.0F;
+                row_b[col] = 0.0F;
+            }
+            const int ramp_lo = std::max(first, ramp_begin);
+            const int ramp_hi = std::min(last, ramp_end - 1);
+            float t = static_cast<float>(ramp_lo) - left;
+            t = std::clamp(t * inv_feather, 0.0F, 1.0F);
+            for (int col = ramp_lo; col <= ramp_hi; ++col) {
+                row_a[col] = 1.0F - t;
+                row_b[col] = t;
+                t += inv_feather;
+            }
+            const int flat_lo = std::max(first, ramp_end);
+            for (int col = flat_lo; col <= last; ++col) {
+                row_a[col] = 0.0F;
+                row_b[col] = 1.0F;
+            }
+            stats.pixels_written += last - first + 1;
+            stats.min_col = std::min(stats.min_col, first);
+            stats.max_col = std::max(stats.max_col, last);
+            ++stats.rows_written;
+            continue;
+        }
         bool row_written = false;
         for (int col = first; col <= last; ++col) {
             if (allow_a[col] == 0 || allow_b[col] == 0) {
                 ++stats.pixels_skipped_invalid_map;
                 continue;
             }
-            if (col < static_cast<int>(std::floor(left)) ||
-                col > static_cast<int>(std::ceil(right))) {
-                // Idempotence guard band: keep the static partition of unity.
-                row_a[col] = base_row_a[col];
-                row_b[col] = base_row_b[col];
-                continue;
-            }
-            const float t = std::clamp((static_cast<float>(col) - left) / feather, 0.0F, 1.0F);
-            bool blocked = false;
-            for (std::size_t other : others) {
-                if (static_weights[other].ptr<float>(row)[col] > 1e-6F) {
-                    blocked = true;
-                    break;
-                }
-            }
-            if (blocked) {
+            if (base_row_a[col] + base_row_b[col] < 1.0F - 1e-6F) {
                 // Keep the baked partition of unity; the band ramps around the
                 // pixel instead of through it.
                 ++stats.pixels_blocked_third_camera;
-                row_a[col] = base_row_a[col];
-                row_b[col] = base_row_b[col];
                 continue;
             }
+            const float t =
+                std::clamp((static_cast<float>(col) - left) * inv_feather, 0.0F, 1.0F);
             row_a[col] = 1.0F - t;
             row_b[col] = t;
             ++stats.pixels_written;
@@ -533,6 +632,36 @@ SeamWeightCheck checkSeamWeights(const std::vector<cv::Mat>& weights,
     }
     check.ok = check.bad_sum == 0 && check.bad_map == 0;
     return check;
+}
+
+namespace {
+std::atomic<bool> g_seam_status_active{false};
+std::atomic<long long> g_seam_residual{0};
+std::atomic<long long> g_seam_residual_unsupported{0};
+std::atomic<int> g_seam_path_min{-1};
+std::atomic<int> g_seam_path_max{-1};
+}  // namespace
+
+void publishDynamicSeamStatus(const DynamicSeamStatus& status) {
+    g_seam_status_active.store(status.active, std::memory_order_relaxed);
+    g_seam_residual.store(status.residual_baked_cut_px, std::memory_order_relaxed);
+    g_seam_residual_unsupported.store(status.residual_unsupported_px,
+                                      std::memory_order_relaxed);
+    g_seam_path_min.store(status.path_min, std::memory_order_relaxed);
+    g_seam_path_max.store(status.path_max, std::memory_order_relaxed);
+}
+
+bool lastDynamicSeamStatus(DynamicSeamStatus* status) {
+    if (status == nullptr || !g_seam_status_active.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    status->active = true;
+    status->residual_baked_cut_px = g_seam_residual.load(std::memory_order_relaxed);
+    status->residual_unsupported_px =
+        g_seam_residual_unsupported.load(std::memory_order_relaxed);
+    status->path_min = g_seam_path_min.load(std::memory_order_relaxed);
+    status->path_max = g_seam_path_max.load(std::memory_order_relaxed);
+    return true;
 }
 
 bool dynamicSeamWarnOnce(const std::string& message) {

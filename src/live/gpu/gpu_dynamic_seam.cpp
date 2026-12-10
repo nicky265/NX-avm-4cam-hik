@@ -216,7 +216,60 @@ bool DynamicSeamRuntime::init(const Params& params) {
             break;
         }
         seam.previous_full.assign(static_cast<std::size_t>(out_h_), kNaN);
-        seam.applied_full.assign(static_cast<std::size_t>(out_h_), kNaN);
+        seam.applied_lo.assign(static_cast<std::size_t>(out_h_), -1);
+        seam.applied_hi.assign(static_cast<std::size_t>(out_h_), -1);
+        // Baked seam geometry, fixed for the run: the cam_a 0.5 crossing (the
+        // column the static pipeline hard-cut) and the first/last column of the
+        // baked blend. Both are needed because the baked feather is a 16 px
+        // ramp, not a one-pixel cut, and the residue detector must find the
+        // whole ramp, not just its centre.
+        seam.baked_cut_lo.assign(static_cast<std::size_t>(out_h_), -1);
+        seam.baked_cut_hi.assign(static_cast<std::size_t>(out_h_), -1);
+        seam.baked_trans_lo.assign(static_cast<std::size_t>(out_h_), -1);
+        seam.baked_trans_hi.assign(static_cast<std::size_t>(out_h_), -1);
+        {
+            const cv::Mat& base_left = static_host_[static_cast<std::size_t>(seam.camera_a)];
+            const cv::Mat& base_right = static_host_[static_cast<std::size_t>(seam.camera_b)];
+            int cut_rows = 0;
+            int trans_rows = 0;
+            for (int y = 0; y < out_h_; ++y) {
+                const float* a = base_left.ptr<float>(y);
+                const float* b = base_right.ptr<float>(y);
+                int cut_lo = -1;
+                int cut_hi = -1;
+                int trans_lo = -1;
+                int trans_hi = -1;
+                for (int x = 1; x < out_w_; ++x) {
+                    if (a[x - 1] >= 0.5F && a[x] < 0.5F) {
+                        if (cut_lo < 0) {
+                            cut_lo = x;
+                        }
+                        cut_hi = x;
+                    }
+                    const bool blended =
+                        a[x] > 1e-3F && a[x] < 0.999F && b[x] > 1e-3F && b[x] < 0.999F;
+                    const bool hard_step = std::fabs(a[x] - a[x - 1]) > 0.5F &&
+                                           b[x] > 1e-3F && b[x - 1] > 1e-3F;
+                    if (blended || hard_step) {
+                        if (trans_lo < 0) {
+                            trans_lo = x;
+                        }
+                        trans_hi = x;
+                    }
+                }
+                seam.baked_cut_lo[static_cast<std::size_t>(y)] = cut_lo;
+                seam.baked_cut_hi[static_cast<std::size_t>(y)] = cut_hi;
+                seam.baked_trans_lo[static_cast<std::size_t>(y)] = trans_lo;
+                seam.baked_trans_hi[static_cast<std::size_t>(y)] = trans_hi;
+                cut_rows += cut_lo >= 0 ? 1 : 0;
+                trans_rows += trans_lo >= 0 ? 1 : 0;
+            }
+            std::fprintf(stderr,
+                         "INFO dynamic_seam: baked cut seam %d cameras %d|%d cut_rows=%d "
+                         "trans_rows=%d\n",
+                         static_cast<int>(seams_.size()), seam.camera_a, seam.camera_b,
+                         cut_rows, trans_rows);
+        }
         seam.row_lo.assign(static_cast<std::size_t>(rows_), -1);
         seam.row_hi.assign(static_cast<std::size_t>(rows_), -1);
         computeSeamRowBounds(seam.band.data(), seam.x_eq_grid.data(), rows_, cols_,
@@ -748,7 +801,8 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
         Seam& seam = seams_[static_cast<std::size_t>(k)];
         const float* raw = h_path_ptr_ + static_cast<std::size_t>(k) * rows_;
         SeamPath filtered;
-        filterSeamPath(raw, rows_, cols_, seam.x_eq_grid.data(), corridor_cells_, &filtered.path);
+        filterSeamPath(raw, rows_, cols_, seam.x_eq_grid.data(), corridor_cells_, &filtered.path,
+                       cfg_.row_smooth_cells);
         filtered.missing_rows = 0;
         int finite = 0;
         for (float value : filtered.path) {
@@ -780,6 +834,28 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
             full[static_cast<std::size_t>(y)] = x;
             seam.previous_full[static_cast<std::size_t>(y)] = x;
         }
+        // Row-direction clamp on the OUTPUT grid as well: each output row may
+        // move at most `row_smooth_cells` px from its neighbour. The grid-level
+        // clamp above works in 1/grid_div cells, so on its own it still allows
+        // a full cell step between two output rows (4 px at grid_div=4), which
+        // is what read on site as a staircase. Forward + backward pass.
+        if (cfg_.row_smooth_cells > 0) {
+            const float limit = static_cast<float>(cfg_.row_smooth_cells);
+            for (int y = 1; y < out_h_; ++y) {
+                float& cur = full[static_cast<std::size_t>(y)];
+                const float prev = full[static_cast<std::size_t>(y - 1)];
+                if (std::isfinite(cur) && std::isfinite(prev)) {
+                    cur = std::clamp(cur, prev - limit, prev + limit);
+                }
+            }
+            for (int y = out_h_ - 2; y >= 0; --y) {
+                float& cur = full[static_cast<std::size_t>(y)];
+                const float next = full[static_cast<std::size_t>(y + 1)];
+                if (std::isfinite(cur) && std::isfinite(next)) {
+                    cur = std::clamp(cur, next - limit, next + limit);
+                }
+            }
+        }
         (void)static_cast<int>(finite);
         seam.filtered = std::move(filtered);
         filtered_[static_cast<std::size_t>(k)] = seam.filtered;
@@ -795,8 +871,8 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
     const int band_slack = std::max(0, cfg_.feather_px / 2 + kBandSlack);
     const int half_feather = std::max(1, cfg_.feather_px) / 2;
     for (Seam& seam : seams_) {
-        const std::vector<float>& old = seam.applied_full;
-        if (static_cast<int>(old.size()) != out_h_) {
+        if (static_cast<int>(seam.applied_lo.size()) != out_h_ ||
+            static_cast<int>(seam.applied_hi.size()) != out_h_) {
             continue;
         }
         cv::Mat& plane_a = scratch_[static_cast<std::size_t>(seam.camera_a)];
@@ -804,21 +880,19 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
         const cv::Mat& base_a = static_host_[static_cast<std::size_t>(seam.camera_a)];
         const cv::Mat& base_b = static_host_[static_cast<std::size_t>(seam.camera_b)];
         for (int y = 0; y < out_h_; ++y) {
-            const float x = old[static_cast<std::size_t>(y)];
-            if (!std::isfinite(x)) {
+            const int left = seam.applied_lo[static_cast<std::size_t>(y)];
+            const int right = seam.applied_hi[static_cast<std::size_t>(y)];
+            if (left < 0 || right < left) {
                 continue;
             }
-            const int left = std::max(0, static_cast<int>(std::floor(x)) - half_feather - band_slack);
-            const int right =
-                std::min(out_w_ - 1, static_cast<int>(std::ceil(x)) + half_feather + band_slack);
             float* row_a = plane_a.ptr<float>(y);
             float* row_b = plane_b.ptr<float>(y);
             const float* base_row_a = base_a.ptr<float>(y);
             const float* base_row_b = base_b.ptr<float>(y);
-            for (int c = left; c <= right; ++c) {
-                row_a[c] = base_row_a[c];
-                row_b[c] = base_row_b[c];
-            }
+            const std::size_t bytes =
+                sizeof(float) * static_cast<std::size_t>(right - left + 1);
+            std::memcpy(row_a + left, base_row_a + left, bytes);
+            std::memcpy(row_b + left, base_row_b + left, bytes);
         }
     }
 
@@ -830,7 +904,8 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
         const SeamBandStats stats =
             applySeamBandWeights(&scratch_, valid_masks_, static_host_, seam.camera_a,
                                  seam.camera_b, path_full[static_cast<std::size_t>(k)],
-                                 cfg_.feather_px);
+                                 cfg_.feather_px, seam.baked_cut_lo.data(),
+                                 seam.baked_cut_hi.data());
         blocked_third_camera += stats.pixels_blocked_third_camera;
     }
     for (int k = 0; k < seam_count_; ++k) {
@@ -849,6 +924,126 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
     }
     timers_.weight_write_ms = msSince(weight_begin);
 
+    // ---- record the painted union and count baked-cut residue --------------
+    // `applied_lo/hi` is exactly what applySeamBandWeights painted, so next
+    // frame's restore can put the static weights back over the whole union (the
+    // old path-only window would leave the flattened plateau behind after the
+    // seam moves back). The residue detector reads the LIVE plane: a pixel of
+    // the baked feather that is farther than feather/2+slack from the new path
+    // and still has a >0.5 weight swing across the feather window means the
+    // union rewrite missed it. Pixels the rewrite cannot touch (invalid map or
+    // a third camera) are reported separately.
+    long long residual_baked = 0;
+    long long residual_unsupported = 0;
+    for (int k = 0; k < seam_count_; ++k) {
+        Seam& seam = seams_[static_cast<std::size_t>(k)];
+        const std::vector<float>& full = path_full[static_cast<std::size_t>(k)];
+        std::vector<int> new_lo(static_cast<std::size_t>(out_h_), -1);
+        std::vector<int> new_hi(static_cast<std::size_t>(out_h_), -1);
+        const cv::Mat& live_a = scratch_[static_cast<std::size_t>(seam.camera_a)];
+        const cv::Mat& live_b = scratch_[static_cast<std::size_t>(seam.camera_b)];
+        int upload_lo = out_w_;
+        int upload_hi = -1;
+        for (int y = 0; y < out_h_; ++y) {
+            const float x = full[static_cast<std::size_t>(y)];
+            if (!std::isfinite(x)) {
+                continue;
+            }
+            const int path_first =
+                std::max(0, static_cast<int>(std::floor(x)) - half_feather - kBandSlack);
+            const int path_last = std::min(
+                out_w_ - 1, static_cast<int>(std::ceil(x)) + half_feather + kBandSlack);
+            int first = path_first;
+            int last = path_last;
+            seamBandUnion(path_first, path_last, seam.baked_cut_lo[static_cast<std::size_t>(y)],
+                          seam.baked_cut_hi[static_cast<std::size_t>(y)], cfg_.feather_px,
+                          kBandSlack, out_w_, &first, &last);
+            new_lo[static_cast<std::size_t>(y)] = first;
+            new_hi[static_cast<std::size_t>(y)] = last;
+            upload_lo = std::min(upload_lo, first);
+            upload_hi = std::max(upload_hi, last);
+            const int old_lo = seam.applied_lo.empty() ? -1 : seam.applied_lo[y];
+            const int old_hi = seam.applied_hi.empty() ? -1 : seam.applied_hi[y];
+            if (old_lo >= 0) {
+                upload_lo = std::min(upload_lo, old_lo);
+                upload_hi = std::max(upload_hi, old_hi);
+            }
+
+            const int trans_lo = seam.baked_trans_lo[static_cast<std::size_t>(y)];
+            const int trans_hi = seam.baked_trans_hi[static_cast<std::size_t>(y)];
+            if (trans_lo < 0 || trans_hi < trans_lo) {
+                continue;
+            }
+            const std::uint8_t* allow_a =
+                valid_masks_[static_cast<std::size_t>(seam.camera_a)].ptr<std::uint8_t>(y);
+            const std::uint8_t* allow_b =
+                valid_masks_[static_cast<std::size_t>(seam.camera_b)].ptr<std::uint8_t>(y);
+            const float* base_row_a =
+                static_host_[static_cast<std::size_t>(seam.camera_a)].ptr<float>(y);
+            const float* base_row_b =
+                static_host_[static_cast<std::size_t>(seam.camera_b)].ptr<float>(y);
+            const int guard = half_feather + band_slack;
+            for (int c = trans_lo; c <= trans_hi; ++c) {
+                if (std::fabs(static_cast<float>(c) - x) <= static_cast<float>(guard)) {
+                    continue;  // inside the new feather: its own ramp is expected
+                }
+                // Coverage test, not a weight-range test: every column of the
+                // union that the rewrite did not skip was written as a pure
+                // 0/1 plateau (or as the new ramp, which the guard excludes).
+                // So a baked-transition column outside the painted union is
+                // exactly a surviving baked cut.
+                if (c >= first && c <= last) {
+                    continue;
+                }
+                if (allow_a[c] == 0 || allow_b[c] == 0 ||
+                    base_row_a[c] + base_row_b[c] < 1.0F - 1e-6F) {
+                    ++residual_unsupported;
+                    continue;
+                }
+                ++residual_baked;
+            }
+        }
+        seam.applied_lo = std::move(new_lo);
+        seam.applied_hi = std::move(new_hi);
+        seam.upload_lo = upload_lo;
+        seam.upload_hi = upload_hi;
+        if (const char* dump = std::getenv("HIKQUAD_SEAM_DUMP"); dump != nullptr) {
+            static int dump_count = 0;
+            if (dump_count < seam_count_) {
+                char name[512];
+                std::snprintf(name, sizeof(name), "%s/seam%d_%dx%d.bin", dump, k, out_w_, out_h_);
+                if (std::FILE* f = std::fopen(name, "wb")) {
+                    const cv::Mat& pa = scratch_[static_cast<std::size_t>(seam.camera_a)];
+                    const cv::Mat& pb = scratch_[static_cast<std::size_t>(seam.camera_b)];
+                    const cv::Mat& ba = static_host_[static_cast<std::size_t>(seam.camera_a)];
+                    const cv::Mat& bb = static_host_[static_cast<std::size_t>(seam.camera_b)];
+                    std::fwrite(seam.applied_lo.data(), sizeof(int), out_h_, f);
+                    std::fwrite(seam.applied_hi.data(), sizeof(int), out_h_, f);
+                    std::fwrite(full.data(), sizeof(float), out_h_, f);
+                    for (int y = 0; y < out_h_; ++y) {
+                        std::fwrite(pa.ptr<float>(y), sizeof(float), out_w_, f);
+                        std::fwrite(pb.ptr<float>(y), sizeof(float), out_w_, f);
+                        std::fwrite(ba.ptr<float>(y), sizeof(float), out_w_, f);
+                        std::fwrite(bb.ptr<float>(y), sizeof(float), out_w_, f);
+                    }
+                    std::fclose(f);
+                }
+                ++dump_count;
+            }
+        }
+    }
+    diag_residual_baked_cut_px_ = residual_baked;
+    diag_residual_unsupported_px_ = residual_unsupported;
+    {
+        DynamicSeamStatus status;
+        status.active = true;
+        status.residual_baked_cut_px = residual_baked;
+        status.residual_unsupported_px = residual_unsupported;
+        status.path_min = diag_path_min_;
+        status.path_max = diag_path_max_;
+        publishDynamicSeamStatus(status);
+    }
+
     bool full_upload = false;
     // ---- sum-to-one self check (stitch.dynamic_seam.sum_check) ------------
     // The baked planes sum to 1 over the whole canvas (verified once in init),
@@ -857,38 +1052,63 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
     // 10-12 ms and would blow the +0.5 ms budget. The band core is additionally
     // validated every frame by checkSeamWeights() above.
     if (cfg_.sum_check && camera_count_ >= 2) {
+        const Clock::time_point sum_begin = Clock::now();
         double rect_min = 1.0;
         double rect_max = 1.0;
         bool any = false;
+        // Per-row union scan (not the whole bounding rect: the seam wanders
+        // across rows, so the rect is nearly the full canvas). The loop is
+        // written for the 4-camera runtime so the compiler unrolls it; other
+        // counts fall back to the generic inner loop.
         for (int k = 0; k < seam_count_; ++k) {
             const Seam& seam = seams_[static_cast<std::size_t>(k)];
-            if (seam.last_col < seam.first_col) {
-                continue;
-            }
-            const std::vector<float>& full = path_full[static_cast<std::size_t>(k)];
-            const int half_feather = std::max(1, cfg_.feather_px) / 2;
             for (int y = 0; y < out_h_; ++y) {
-                const float x = full[static_cast<std::size_t>(y)];
-                if (!std::isfinite(x)) {
+                const int left = seam.applied_lo.empty() ? -1 : seam.applied_lo[y];
+                const int right = seam.applied_hi.empty() ? -1 : seam.applied_hi[y];
+                if (left < 0 || right < left) {
                     continue;
                 }
-                const int left = std::max(
-                    seam.first_col, static_cast<int>(std::floor(x)) - half_feather - kBandSlack);
-                const int right = std::min(
-                    seam.last_col, static_cast<int>(std::ceil(x)) + half_feather + kBandSlack);
-                for (int c = left; c <= right; ++c) {
-                    double sum = 0.0;
-                    for (int camera = 0; camera < camera_count_; ++camera) {
-                        sum += scratch_[static_cast<std::size_t>(camera)].ptr<float>(y)[c];
+                float row_min = 1.0F;
+                float row_max = 1.0F;
+                bool first = true;
+                if (camera_count_ == 4) {
+                    const float* r0 = scratch_[0].ptr<float>(y);
+                    const float* r1 = scratch_[1].ptr<float>(y);
+                    const float* r2 = scratch_[2].ptr<float>(y);
+                    const float* r3 = scratch_[3].ptr<float>(y);
+                    for (int c = left; c <= right; ++c) {
+                        const float sum = r0[c] + r1[c] + r2[c] + r3[c];
+                        if (first) {
+                            row_min = sum;
+                            row_max = sum;
+                            first = false;
+                        } else {
+                            row_min = std::min(row_min, sum);
+                            row_max = std::max(row_max, sum);
+                        }
                     }
-                    if (!any) {
-                        rect_min = sum;
-                        rect_max = sum;
-                        any = true;
-                    } else {
-                        rect_min = std::min(rect_min, sum);
-                        rect_max = std::max(rect_max, sum);
+                } else {
+                    for (int c = left; c <= right; ++c) {
+                        float sum = 0.0F;
+                        for (int camera = 0; camera < camera_count_; ++camera) {
+                            sum += scratch_[static_cast<std::size_t>(camera)].ptr<float>(y)[c];
+                        }
+                        if (first) {
+                            row_min = sum;
+                            row_max = sum;
+                            first = false;
+                        } else {
+                            row_min = std::min(row_min, sum);
+                            row_max = std::max(row_max, sum);
+                        }
                     }
+                }
+                if (!first) {
+                    rect_min = any ? std::min(rect_min, static_cast<double>(row_min))
+                                   : static_cast<double>(row_min);
+                    rect_max = any ? std::max(rect_max, static_cast<double>(row_max))
+                                   : static_cast<double>(row_max);
+                    any = true;
                 }
             }
         }
@@ -926,6 +1146,7 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
             }
             full_upload = true;
         }
+        diag_sum_check_ms_ = msSince(sum_begin);
     }
 
     // ---- upload only the changed column bands ------------------------------
@@ -984,34 +1205,21 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
     for (int k = 0; k < seam_count_; ++k) {
         Seam& seam = seams_[static_cast<std::size_t>(k)];
         const std::vector<float>& full = path_full[static_cast<std::size_t>(k)];
-        int lo = out_w_;
-        int hi = -1;
         for (int y = 0; y < out_h_; ++y) {
             const float x = full[static_cast<std::size_t>(y)];
             if (!std::isfinite(x)) {
                 continue;
             }
-            lo = std::min(lo, static_cast<int>(std::floor(x)) - slack);
-            hi = std::max(hi, static_cast<int>(std::ceil(x)) + slack);
             path_min = std::min(path_min, static_cast<int>(std::lround(x)));
             path_max = std::max(path_max, static_cast<int>(std::lround(x)));
         }
-        // The upload must also cover last frame's rect: that is where the
-        // restore above changed the plane back to the baked weights.
-        if (static_cast<int>(seam.applied_full.size()) == out_h_) {
-            for (int y = 0; y < out_h_; ++y) {
-                const float x = seam.applied_full[static_cast<std::size_t>(y)];
-                if (!std::isfinite(x)) {
-                    continue;
-                }
-                lo = std::min(lo, static_cast<int>(std::floor(x)) - slack);
-                hi = std::max(hi, static_cast<int>(std::ceil(x)) + slack);
-            }
-        }
+        // `upload_lo/hi` already covers this frame's union and last frame's
+        // union (the restore above rewrote that range back to the base weights).
+        int lo = seam.upload_lo;
+        int hi = seam.upload_hi;
         if (hi < lo) {
             seam.first_col = 0;
             seam.last_col = -1;
-            seam.applied_full = full;
             continue;
         }
         lo = std::max(0, lo);
@@ -1022,18 +1230,20 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
         // valid: applySeamBandWeights leaves such columns at the baked value,
         // so a non-zero count is expected only where the static support and
         // the path disagree (it must be 0 for this replay).
-        const int half_feather = std::max(1, cfg_.feather_px) / 2;
         for (int y = 0; y < out_h_; ++y) {
             const float x = full[static_cast<std::size_t>(y)];
             if (!std::isfinite(x)) {
                 continue;
             }
-            const int left = std::max(lo, static_cast<int>(std::floor(x)) - half_feather - kBandSlack);
-            const int right =
-                std::min(hi, static_cast<int>(std::ceil(x)) + half_feather + kBandSlack);
-            const int core_left = std::max(lo, static_cast<int>(std::floor(x)) - half_feather);
+            const int left = seam.applied_lo.empty() ? -1 : seam.applied_lo[y];
+            const int right = seam.applied_hi.empty() ? -1 : seam.applied_hi[y];
+            if (left < 0 || right < left) {
+                continue;
+            }
+            const int core_left =
+                std::max(left, static_cast<int>(std::floor(x)) - half_feather);
             const int core_right =
-                std::min(hi, static_cast<int>(std::ceil(x)) + half_feather);
+                std::min(right, static_cast<int>(std::ceil(x)) + half_feather);
             const std::uint8_t* allow_a =
                 valid_masks_[static_cast<std::size_t>(seam.camera_a)].ptr<std::uint8_t>(y);
             const std::uint8_t* allow_b =
@@ -1133,10 +1343,6 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
         }
         std::fflush(trace_file_);
     }
-    // The plane now holds this frame's path; next frame restores from here.
-    for (int k = 0; k < seam_count_; ++k) {
-        seams_[static_cast<std::size_t>(k)].applied_full = path_full[static_cast<std::size_t>(k)];
-    }
     if ((applied_frames_ % 10) == 0) {
         int clamped_rows = 0;
         for (const SeamPath& path : filtered_) {
@@ -1145,11 +1351,12 @@ bool DynamicSeamRuntime::apply(cudaStream_t compute) {
         std::fprintf(stderr,
                      "INFO dynamic_seam: frame=%d path_min=%d path_max=%d sumw_min=%.6f "
                      "effective_sumw_min=%.6f clamped_rows=%d unpaired_cols=%d "
-                     "sum_bad_frames=%d unpaired_core_px=%d sum_check_ms=%.3f "
-                     "upload_ms=%.3f\n",
+                     "sum_bad_frames=%d unpaired_core_px=%d residual_baked_cut_px=%lld "
+                     "residual_unsupported_px=%lld sum_check_ms=%.3f upload_ms=%.3f\n",
                      applied_frames_, diag_path_min_, diag_path_max_, diag_sumw_min_,
                      diag_sumw_min_, clamped_rows, diag_unpaired_cols_, diag_sum_bad_frames_,
-                     diag_unpaired_core_px_, diag_sum_check_ms_, timers_.upload_ms);
+                     diag_unpaired_core_px_, diag_residual_baked_cut_px_,
+                     diag_residual_unsupported_px_, diag_sum_check_ms_, timers_.upload_ms);
         diag_unpaired_cols_ = 0;
         diag_unpaired_core_px_ = 0;
     }

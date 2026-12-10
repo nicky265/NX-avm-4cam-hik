@@ -60,6 +60,11 @@ struct DynamicSeamConfig {
     /// Temporal clamp in full-resolution px: a new path may not move more than
     /// this from the previous path. <= 0 disables the clamp.
     double max_step_px = 4.0;
+    /// Row-direction smoothing: after the median9 + MA9 pass the path can still
+    /// jump between adjacent band rows. Clamp |path[r]-path[r-1]| to this many
+    /// grid cells (grid_div=4 -> 2 cells = 8 grid-row px = 2 px per output
+    /// row). 0 disables the clamp.
+    int row_smooth_cells = 2;
     /// Full-canvas sum-to-one self check of the weight planes every applied
     /// frame. A pixel whose weights do not sum to 1 is logged once and then
     /// renormalised (the blend assumes sum w == 1 and the kernel does not
@@ -143,19 +148,39 @@ SeamPath solveSeamPathCpu(const std::vector<float>& energy,
 /// The post-DP half of _solve_single: interpolate over rows without band,
 /// median9, MA9, clip to x_eq+-corridor and to [0, cols-1]. Used on the raw
 /// path produced by the GPU DP so both backends share the exact filter.
+/// `row_smooth_cells` > 0 additionally clamps the row-to-row change to that
+/// many grid cells (applied after the MA9; 0 keeps the historical behaviour).
 void filterSeamPath(const float* raw_path, int rows, int cols, const float* x_eq,
-                    int corridor, std::vector<float>* path);
+                    int corridor, std::vector<float>* path, int row_smooth_cells = 0);
+
+/// Union of the new path band and the baked cut band, in output columns:
+/// first/last include the +/- (feather/2 + slack) margin on both ends, where
+/// `slack` is the historical 4 px guard. `baked_lo/hi` < 0 means the row has no
+/// baked cut and the result is the path band only. Shared by the weight writer
+/// and the runtime so the painted/restored/uploaded rect cannot drift apart.
+void seamBandUnion(int path_first, int path_last, int baked_lo, int baked_hi,
+                   int feather_px, int slack, int width, int* first, int* last);
 
 /// Rewrite the hard-cut feather for one camera pair, in place, in full-
-/// resolution output geometry. Only columns [x_s-N/2-4, x_s+N/2+4] are touched,
-/// and a pixel is only modified when BOTH cameras are geometrically valid there
-/// (offline `pair_valid`); everything else keeps the static weights.
+/// resolution output geometry. The rewritten band is the UNION of the new path
+/// band [x_s-N/2-slack, x_s+N/2+slack] and the baked cut band
+/// [baked_cut-N/2-slack, baked_cut+N/2+slack]: every pixel of the union gets
+/// the monotone 1-t/t profile centred on the new path, so the columns between
+/// the new and the baked seam become pure 0/1 and the old baked ramp (the
+/// second edge a moving seam leaves behind) is flattened. A pixel is only
+/// modified when BOTH cameras are geometrically valid there (offline
+/// `pair_valid`) and no third camera owns it; everything else keeps the static
+/// weights.
 /// `path_full` is one seam centre per output row (NaN = no seam that row).
+/// `baked_cut_lo/hi` are one entry per output row (min/max column where the
+/// baked cam_a weight crosses 0.5, -1 = none); pass null to derive them from
+/// `static_weights` inside the call.
 SeamBandStats applySeamBandWeights(std::vector<cv::Mat>* weights,
                                    const std::vector<cv::Mat>& valid_masks,
                                    const std::vector<cv::Mat>& static_weights, int camera_a,
                                    int camera_b, const std::vector<float>& path_full,
-                                   int feather_px);
+                                   int feather_px, const int* baked_cut_lo = nullptr,
+                                   const int* baked_cut_hi = nullptr);
 
 /// Assert the two contracts on the rewritten band: Σw==1 within 1e-4 and
 /// w>1e-6 => the camera's map is valid. `weights` are the live planes,
@@ -178,5 +203,24 @@ bool solveSeamPathGpuForTest(const std::vector<float>& energy,
 /// WARN-once-on-failure helper used by the engines: returns false (and logs
 /// once per process) when a dynamic-seam stage has to fall back to static.
 bool dynamicSeamWarnOnce(const std::string& message);
+
+/// Per-frame dynamic-seam residue observable, published by the GPU runtime and
+/// read by the /status JSON (Stats::snapshotJson). Process-global on purpose:
+/// Stats::Config is frozen and takes no engine handle.
+struct DynamicSeamStatus {
+    bool active = false;
+    /// Pixels of the live weight plane that still carry the baked feather
+    /// blend (a >0.5 weight swing inside one feather window) farther than
+    /// feather/2+slack from the new path. After the union rewrite this is 0.
+    long long residual_baked_cut_px = 0;
+    /// Subset of the above the rewrite cannot legally touch: a map is invalid
+    /// there or a third camera owns the pixel (kept at the baked value).
+    long long residual_unsupported_px = 0;
+    int path_min = -1;
+    int path_max = -1;
+};
+
+void publishDynamicSeamStatus(const DynamicSeamStatus& status);
+bool lastDynamicSeamStatus(DynamicSeamStatus* status);
 
 }  // namespace hikquad::live

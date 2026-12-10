@@ -12,6 +12,7 @@
 "stitch": { "dynamic_seam": {
    "enabled": false, "grid_div": 4, "corridor_px": 96, "feather_px": 16,
    "interval_frames": 1, "delay_frames": 1, "lambda": 0.05, "kappa": 0.05, "max_step_px": 4,
+   "row_smooth_cells": 2,
    "energy": { "w_color": 0.4, "w_grad": 0.4, "w_disparity": 0.2, "sigma_d_px": 24 }
 } }
 ```
@@ -27,6 +28,7 @@
 | `lambda` | 0.05 | 列步长罚（与离线相同） |
 | `kappa` | 0.05 | 首行先验强度（与离线相同） |
 | `max_step_px` | 4 | 与上一帧全分辨率路径的最大位移（时间钳制，秒级“缝搬家”） |
+| `row_smooth_cells` | 2 | 行方向钳制：median9+MA9 之后 `\|path[r]-path[r-1]\|` 不得超过这么多网格格（默认 2 格 = 8 全分辨率 px）。0 关闭。用于消除“一个区间里有多道缝”的阶梯形路径 |
 | `energy.w_*` | .4/.4/.2 | 能量权重；`.w_disparity` 仅为配置兼容保留，在线 Ed=0 |
 | `energy.sigma_d_px` | 24 | 同上（离线视差图用；在线不可得） |
 
@@ -42,13 +44,24 @@
    置 1e6。在线没有视差图，`w_disparity` 不参与（已知限制）。
 3. **DP**：一条缝一个 block（列并行、行串行），完全复刻离线 `_solve_single`：每行带范围裁剪、
    首行 `kappa*|x-x_eq|/corridor` 先验、`|Δx|<=1` 罚 `lambda`、严格 `<` 保留先到步长、回溯。
-4. **smooth**：与离线相同的 `interp`+median9+MA9，再裁回 `x_eq±corridor`。这一层在网格上做，
-   上采样回全分辨率时最多带来 1 px 级别差异（实测 CPU 端口 vs 离线 Python 最大 0.0005 px）。
-5. **weight-write**：把 `x_s` 换成全分辨率列，按硬切语义重写 ±(`feather_px/2`+4) 带：
-   `t=clip((x-(x_s-feather/2))/feather,0,1)`，`w[b]=t`、`w[a]=1-t`；带外保留静态归一化权重，
-   因此整体 `Σw=1` 仍然成立（离线同一标准）。任一路在该像素 map 无效则跳过该像素。
-6. **upload**：双缓冲设备权重面（每相机 2 份，3072×768 float），只对受影响列的并集做
-   `cudaMemcpy2DAsync`，然后翻转 `cam_table` 里的权重指针并重传 64 B/相机的相机表。
+4. **smooth**：与离线相同的 `interp`+median9+MA9，再裁回 `x_eq±corridor`；之后按
+   `row_smooth_cells` 做一次前后向 Lipschitz 钳制（默认 2 格），把带宽突变造成的阶梯路径压平。
+   网格层的钳制在 1/grid_div 格上生效，上采样回全分辨率后相邻输出行仍可能出现 1 整格
+   （grid_div=4 时 4 px）的台阶；因此上采样之后再用同一个 `row_smooth_cells` 以**输出 px**
+   为单位做一次前后向钳制，保证相邻输出行的路径变化不超过 `row_smooth_cells` px（实测 8199
+   回放 317 帧全程 max 2.0 px）。
+5. **weight-write**：取**新路径带与烘焙缝带的并集**，整段写单调剖面：
+   `lo = min(path, baked_cut) - feather/2 - 4`、`hi = max(...) + feather/2 + 4`，
+   `t=clip((x-(path-feather/2))/feather,0,1)`，`w[b]=t`、`w[a]=1-t`。并集内远离新缝的一侧
+   因此是纯 0/1，旧烘焙羽化斜坡被压平；否则缝移动后同一行会同时存在“新缝 + 旧烘焙缝”两道
+   边（2026-12-10 实拍根因）。并集外保留静态归一化权重，`Σw=1` 仍成立（离线同一标准）。
+   任一路在该像素 map 无效、或有第三路相机占位则跳过该像素并单独计数。
+   烘焙缝列由 `static_weights` 逐行推出（cam_a 权重由 `>=0.5` 落到 `<0.5` 的列，可能多处取
+   最小/最大），启动时缓存。
+6. **upload**：双缓冲设备权重面（每相机 2 份，3072×768 float），只对**本帧并集 ∪ 上帧并集**
+   的列范围做 `cudaMemcpy2DAsync`（上帧并集是被 restore 改回静态权重的区域），然后翻转
+   `cam_table` 里的权重指针并重传 64 B/相机的相机表。上一帧的并集逐行记录在 `applied_lo/hi`，
+   所以缝缩回时不会留下上帧压平的平台。
 7. 下一帧融合 kernel 直接用新表——kernel、LUT、静态权重格式都不用改。
 
 失败回退：显存/CUDA/求解/权重校验（`Σw!=1` 或 `w>1e-6 而 map 无效`）任一步出错 → WARN 一次
@@ -98,7 +111,21 @@
   （某相机权重全 0）验证开启动态后输出仍与静态逐字节一致（求解在该缝上无带，权重保持静态）。
 - 编码/采集不中断：求解全部异步，`beginFrame` 最多等一次上一帧的 solve event。
 
-## 6. 已知限制
+## 6. 残留检测（/status）
+
+每帧在已应用权重面上统计两个数字，写进 `/status` 的 `dynamic_seam{}` 和每 10 帧的 INFO 日志：
+
+| 字段 | 语义 |
+| --- | --- |
+| `residual_baked_cut_px` | 距新路径 > `feather/2+4`、且仍能在羽化窗内看到 >0.5 权重摆幅（或仍是 0/1 之间的混合）的像素数。并集重写正确时为 0 |
+| `residual_unsupported_px` | 上述像素中 map 无效或第三路相机占位、按契约不能改写的部分，单独计数豁免 |
+| `path_min` / `path_max` | 本帧四条缝的路径列范围（诊断缝是否真的在动） |
+
+检测器读的是**应用后的权重面**（`scratch_`），不是静态权重；静态权重只用来预计算烘焙缝列与
+烘焙混合带的范围。`/status` 输出示例：`"dynamic_seam":{"active":true,
+"residual_baked_cut_px":0,"residual_unsupported_px":0,"path_min":...,"path_max":...}`。
+
+## 7. 已知限制
 
 1. **缝仍会“搬家”**：几何（`x_eq`）与搜索走廊是静态的，但能量项随场景纹理变化，最佳路径会在
    走廊内移动；`max_step_px` 只限制单帧位移，不阻止缓慢漂移。1000 帧内路径稳定（需实测确认，

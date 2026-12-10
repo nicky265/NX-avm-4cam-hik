@@ -53,6 +53,8 @@
 
 #include "hikquad/live/stats.hpp"
 
+#include "hikquad/live/dynamic_seam.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1076,6 +1078,22 @@ struct Stats::Impl {
         out << ",";
         addNullable(out, "gpu_load_pct", sys.gpu_load_pct, 1);
         out << "}";
+        // Dynamic seam residue (published by the GPU runtime each frame). Kept
+        // out of StatsSnapshot because that struct is a frozen interface.
+        {
+            DynamicSeamStatus seam_status;
+            out << ",\"dynamic_seam\":";
+            if (lastDynamicSeamStatus(&seam_status)) {
+                out << "{\"active\":true"
+                    << ",\"residual_baked_cut_px\":" << seam_status.residual_baked_cut_px
+                    << ",\"residual_unsupported_px\":"
+                    << seam_status.residual_unsupported_px
+                    << ",\"path_min\":" << seam_status.path_min
+                    << ",\"path_max\":" << seam_status.path_max << "}";
+            } else {
+                out << "null";
+            }
+        }
         out << ",\"alerts\":[";
         for (std::size_t i = 0; i < alerts_copy.size(); ++i) {
             if (i != 0) {

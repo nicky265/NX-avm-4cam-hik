@@ -94,6 +94,8 @@ public:
     int fallbackCount() const { return fallback_count_; }
     const std::vector<SeamPath>& filteredPaths() const { return filtered_; }
     const SeamStageTimers& lastTimers() const { return timers_; }
+    long long residualBakedCutPx() const { return diag_residual_baked_cut_px_; }
+    long long residualUnsupportedPx() const { return diag_residual_unsupported_px_; }
 
 private:
     struct Seam {
@@ -131,9 +133,21 @@ private:
         int last_col = -1;
         // Previous full-resolution path (temporal clamp), NaN where unknown.
         std::vector<float> previous_full;
-        // Path actually written by the last apply(): used to restore stale
-        // feather ramps and to upload the union of the old and new rects.
-        std::vector<float> applied_full;
+        // Last applied union band per output row (-1 = no band): restore writes
+        // the static weights back over exactly these columns, and the upload
+        // covers the union of this and last frame's range.
+        std::vector<int> applied_lo;
+        std::vector<int> applied_hi;
+        // Upload rect of the last update: union of this and last frame's band.
+        int upload_lo = 0;
+        int upload_hi = -1;
+        // Baked seam derived once from the static weights: the min/max column
+        // where cam_a crosses 0.5 (per row) and the first/last column of the
+        // baked blend (fractional pair weights), both -1 when absent.
+        std::vector<int> baked_cut_lo;
+        std::vector<int> baked_cut_hi;
+        std::vector<int> baked_trans_lo;
+        std::vector<int> baked_trans_hi;
     };
 
     bool fail(const char* what, cudaStream_t compute);
@@ -212,6 +226,8 @@ private:
     int diag_path_max_ = 0;
     float diag_sumw_min_ = 1.0F;
     float diag_sumw_max_ = 1.0F;
+    long long diag_residual_baked_cut_px_ = 0;
+    long long diag_residual_unsupported_px_ = 0;
     SeamStageTimers timers_;
     std::vector<SeamPath> filtered_;
     // Optional per-frame path trace (env HIKQUAD_SEAM_TRACE=<csv>): one row per

@@ -26,6 +26,7 @@
       "lambda": 0.05,
       "kappa": 0.05,
       "max_step_px": 4,
+      "row_smooth_cells": 2,
       "energy": {
         "w_color": 0.4,
         "w_grad": 0.4,

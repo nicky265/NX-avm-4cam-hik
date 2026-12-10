@@ -263,6 +263,7 @@ LiveConfig loadLiveConfig(const std::string& path) {
             ds.lambda = numberOr(dynamic, "lambda", ds.lambda);
             ds.kappa = numberOr(dynamic, "kappa", ds.kappa);
             ds.max_step_px = numberOr(dynamic, "max_step_px", ds.max_step_px);
+            ds.row_smooth_cells = intOr(dynamic, "row_smooth_cells", ds.row_smooth_cells);
             ds.sum_check = boolOr(dynamic, "sum_check", ds.sum_check);
             ds.normalize_guard = boolOr(dynamic, "normalize_guard", ds.normalize_guard);
             const cv::FileNode energy = dynamic["energy"];
@@ -430,6 +431,8 @@ LiveConfig loadLiveConfig(const std::string& path) {
                 "stitch.dynamic_seam.kappa must be >= 0");
         require(std::isfinite(ds.max_step_px),
                 "stitch.dynamic_seam.max_step_px must be finite");
+        require(ds.row_smooth_cells >= 0 && ds.row_smooth_cells <= 64,
+                "stitch.dynamic_seam.row_smooth_cells must be 0..64");
         if (ds.normalize_guard) {
             (void)hikquad::live::dynamicSeamWarnOnce(
                 "stitch.dynamic_seam.normalize_guard is parsed but the kernel-side "
