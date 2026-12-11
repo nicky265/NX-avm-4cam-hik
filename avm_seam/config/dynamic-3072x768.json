@@ -1,0 +1,53 @@
+{
+  "camera_count": 4,
+  "source_width": 1840,
+  "source_height": 1840,
+  "out_width": 3072,
+  "out_height": 768,
+  "calibration_dir": "../avm_pipeline/20261211-0120_dynenergy_v1",
+  "lut_dir": "",
+  "backend": "gpu",
+  "gain": true,
+  "require_normalized_weights": false,
+  "allow_invalid_weight_map": false,
+  "adaptive_feather": {
+    "enabled": true,
+    "motion_threshold_rel": 0.035,
+    "noise_floor_k": 3.0,
+    "hysteresis_frames": 3,
+    "alt_weight_file": "weight_motion.bin"
+  },
+  "dynamic_seam": {
+    "enabled": true,
+    "grid_div": 4,
+    "corridor_px": 192,
+    "feather_px": 16,
+    "interval_frames": 1,
+    "delay_frames": 1,
+    "lambda": 0.2,
+    "kappa": 0.05,
+    "lambda_t": 0.10,
+    "max_step_px": 10.0,
+    "row_smooth_cells": 2,
+    "sum_check": true,
+    "normalize_guard": false,
+    "stability": {
+      "enabled": true,
+      "anchor_alpha": 0.03,
+      "anchor_lambda": 0.10,
+      "dead_band_tau": 0.03,
+      "vote_k": 5,
+      "anchor_px_max": 24
+    },
+    "energy": {
+      "w_color": 0.8,
+      "w_grad": 0.15,
+      "w_disparity": 0.2,
+      "sigma_d_px": 24.0,
+      "norm_json": "seam_energy_norm.json",
+      "disp_bin": "seam_disparity.bin",
+      "use_fixed_norm": true,
+      "step_shift_cells": 1
+    }
+  }
+}

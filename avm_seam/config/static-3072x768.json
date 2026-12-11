@@ -1,0 +1,23 @@
+{
+  "camera_count": 4,
+  "source_width": 1840,
+  "source_height": 1840,
+  "out_width": 3072,
+  "out_height": 768,
+  "calibration_dir": "../avm_pipeline/20261211-0120_dynenergy_v1",
+  "lut_dir": "",
+  "backend": "cpu",
+  "gain": true,
+  "require_normalized_weights": false,
+  "allow_invalid_weight_map": false,
+  "adaptive_feather": {
+    "enabled": true,
+    "motion_threshold_rel": 0.035,
+    "noise_floor_k": 3.0,
+    "hysteresis_frames": 3,
+    "alt_weight_file": "weight_motion.bin"
+  },
+  "dynamic_seam": {
+    "enabled": false
+  }
+}
