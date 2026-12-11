@@ -6,12 +6,31 @@
 
 ```bash
 sudo apt install build-essential cmake libopencv-dev
-# MVS SDK 默认安装到 /opt/MVS
+# MVS SDK 默认安装到 /opt/MVS，可用 -DHIK_SDK_ROOT=... 覆盖
+
+cmake --preset default      # Release + CUDA，构建目录固定为 build/
+cmake --build --preset default -j
+ctest --preset default      # 可选：跑不依赖相机的 CTest 套件
+```
+
+预设（`CMakePresets.json`）：
+
+| 预设 | 目录 | 说明 |
+| --- | --- | --- |
+| `default` | `build/` | Release + CUDA，测试与工具全开（默认） |
+| `cpu` | `build-cpu/` | Release，`HIK_QUAD_ENABLE_CUDA=OFF` |
+| `debug` | `build-debug/` | Debug，CPU only |
+
+不用预设时等价于：
+
+```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-生成三个程序：`build/hik_quad_capture`、`build/hik_quad_calib`、`build/hik_quad_stitch`。
+生成四个程序：`build/hik_quad_capture`、`build/hik_quad_calib`、
+`build/hik_quad_stitch`、`build/hik_quad_live`。CUDA 缺失时 `Cuda.cmake`
+自动降级为 CPU 构建，不会中断配置。构建产物、`data/`、`output/` 均不进仓库。
 
 ## 标定（只需一次）
 
@@ -110,7 +129,35 @@ AE，最多 3 次，防止来回抖。
 设计与调参见 [docs/AUTO-EXPOSURE.md](docs/AUTO-EXPOSURE.md)，2026-12-10 的
 oneshot 实测（锁定时刻、锁后 p50 波动、四路亮度差冻结）见该文档 v3 章节。
 
-## 代码结构
+## 工程结构
+
+每个目录自带一个 `CMakeLists.txt`，顶层只做选项、依赖发现和 `add_subdirectory`：
+
+```
+hik-quad_gpu/
+├── CMakeLists.txt          # project()、选项、find_package、子目录
+├── CMakePresets.json       # default / cpu / debug 三套预设
+├── cmake/
+│   ├── HikSDK.cmake        # MVS SDK 定位 + hik_quad_configure_rpath()
+│   ├── Cuda.cmake          # CUDA 探测，失败自动降级 CPU
+│   └── ProjectWarnings.cmake
+├── include/hikquad/        # 公共头文件
+│   └── live/               # 实时管线冻结接口（纯 C++）
+├── src/
+│   ├── CMakeLists.txt      # hikquad_core（相机/标定/LUT/拼接）
+│   └── live/
+│       ├── CMakeLists.txt  # hikquad_live（glob *.cpp）
+│       └── gpu/            # hikquad_gpu（仅 CUDA=ON）
+├── apps/                   # hik_quad_capture / calib / stitch / live
+├── tests/                  # CTest：test_*.cpp → 一个可执行 + 一个用例
+├── tools/                  # 开发工具：*.cpp → 一个可执行；*.py 脚本
+├── config/                 # 标定与实时管线 JSON
+├── scripts/                # USB/长测/验收 shell 与 python
+├── docs/                   # 设计、结果、契约文档
+├── avm_seam/               # 独立打包的 AVM 缝引擎（自带 CMake，构建方式见其 README）
+├── data/、output/          # 运行数据（gitignore）
+└── build/、build-*/        # 构建产物（gitignore）
+```
 
 | 路径 | 内容 |
 | --- | --- |
@@ -119,4 +166,9 @@ oneshot 实测（锁定时刻、锁后 p50 波动、四路亮度差冻结）见�
 | `src/calibration*.cpp`、`src/lut.cpp` | 棋盘格标定、外参估计、柱面 LUT 与权重生成 |
 | `src/stitcher.cpp` | 按 LUT 重映射并做加权融合 |
 | `src/config.cpp`、`src/cli.cpp` | JSON 配置与命令行解析 |
-| `apps/` | 三个可执行程序及其共享入口工具 |
+| `src/live/` | 采集/同步/拼接/展示/统计的实时管线实现 |
+| `src/live/gpu/` | CUDA 拼接与动态缝求解（`HIK_QUAD_ENABLE_CUDA=ON` 时） |
+| `apps/` | 四个可执行程序及共享入口工具 |
+| `tests/` | 不依赖相机的 CTest 用例，工作目录固定为源码根 |
+| `tools/` | 基准、探针、LUT 生成等开发工具 |
+| `docs/` | 架构、设计、验收与结果文档 |

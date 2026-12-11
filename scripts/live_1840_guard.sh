@@ -38,7 +38,7 @@ ATTEMPTS=4
 FULL_RETRIES=0
 STRICT=0
 CONFIG="config/live.json"
-BUILD_DIR="build-09-a"
+BUILD_DIR="build"
 OUT_DIR=""
 PORTS="2-1.1 2-1.2 2-1.3 2-1.4"
 FPS_MIN="19.5"          # 09 §6 acceptance threshold (whole run)
@@ -56,7 +56,7 @@ usage: scripts/live_1840_guard.sh [options]
   --strict             require incomplete == 0 (default accepts <=0.1% of frames)
   --fps-min FPS        whole-run acceptance fps (default: 19.5)
   --config PATH        live config (default: config/live.json)
-  --build-dir PATH     build directory (default: build-09-a)
+  --build-dir PATH     build directory (default: build)
   --out DIR            artifact directory (default: data/diag09/guard-<timestamp>)
 
 Each attempt re-enumerates the four camera ports, starts the capture, checks the

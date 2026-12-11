@@ -190,7 +190,7 @@ void testHoleIsNotSilent(const Scene& base) {
 }
 
 void run() {
-    const std::string root = std::string(HIK_QUAD_SOURCE_DIR) + "/build-09-a/test-tmp";
+    const std::string root = std::string(HIK_QUAD_BINARY_DIR) + "/test-tmp";
     std::filesystem::create_directories(root);
 
     Scene base;

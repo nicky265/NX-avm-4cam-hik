@@ -15,7 +15,7 @@ if(HIK_QUAD_ENABLE_CUDA)
 endif()
 
 add_library(hikquad_live STATIC ${HIKQUAD_LIVE_SOURCES})
-target_include_directories(hikquad_live PUBLIC "${CMAKE_SOURCE_DIR}/include")
+target_include_directories(hikquad_live PUBLIC "${PROJECT_SOURCE_DIR}/include")
 target_link_libraries(hikquad_live
   PUBLIC
     hikquad_core

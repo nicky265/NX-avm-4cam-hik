@@ -1,0 +1,67 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 18, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "Release + CUDA (canonical build/)",
+      "description": "CUDA backend, tests and tools enabled. Binaries land in build/.",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "HIK_QUAD_ENABLE_CUDA": "ON",
+        "HIK_QUAD_BUILD_TESTS": "ON",
+        "HIK_QUAD_BUILD_TOOLS": "ON"
+      }
+    },
+    {
+      "name": "cpu",
+      "displayName": "Release, CPU only (build-cpu/)",
+      "description": "Same as default but HIK_QUAD_ENABLE_CUDA=OFF. Useful on machines without the toolkit.",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build-cpu",
+      "cacheVariables": { "HIK_QUAD_ENABLE_CUDA": "OFF" }
+    },
+    {
+      "name": "debug",
+      "displayName": "Debug, CPU only (build-debug/)",
+      "description": "Unoptimised CPU-only build for stepping through the pipeline.",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/build-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "HIK_QUAD_ENABLE_CUDA": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "default", "configurePreset": "default" },
+    { "name": "cpu", "configurePreset": "cpu" },
+    { "name": "debug", "configurePreset": "debug" }
+  ],
+  "testPresets": [
+    {
+      "name": "default",
+      "configurePreset": "default",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 2 }
+    },
+    {
+      "name": "cpu",
+      "configurePreset": "cpu",
+      "output": { "outputOnFailure": true },
+      "execution": { "jobs": 2 }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "default",
+      "steps": [
+        { "type": "configure", "name": "default" },
+        { "type": "build", "name": "default" },
+        { "type": "test", "name": "default" }
+      ]
+    }
+  ]
+}

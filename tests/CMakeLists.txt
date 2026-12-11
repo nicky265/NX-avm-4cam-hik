@@ -14,8 +14,9 @@ foreach(_src ${HIKQUAD_TEST_SOURCES})
   get_filename_component(_name "${_src}" NAME_WE)
   add_executable(${_name} "${_src}")
   target_compile_definitions(${_name} PRIVATE
-    HIK_QUAD_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-    HIK_QUAD_CALIBRATION_DIR="${CMAKE_SOURCE_DIR}/../Calibration/2026-12-3_1"
+    HIK_QUAD_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+    HIK_QUAD_BINARY_DIR="${CMAKE_BINARY_DIR}"
+    HIK_QUAD_CALIBRATION_DIR="${PROJECT_SOURCE_DIR}/../Calibration/2026-12-3_1"
   )
   target_link_libraries(${_name} PRIVATE hikquad_live hikquad_warnings)
   if(TARGET hikquad_gpu)
@@ -24,7 +25,7 @@ foreach(_src ${HIKQUAD_TEST_SOURCES})
   hik_quad_configure_rpath(${_name})
   add_test(NAME ${_name} COMMAND ${_name})
   set_tests_properties(${_name} PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
     TIMEOUT 120
   )
 endforeach()

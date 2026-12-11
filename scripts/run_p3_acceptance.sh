@@ -2,7 +2,7 @@
 # P3 回放验收一键复跑（无需相机、无需显示器、无人值守）。
 #
 #   scripts/run_p3_acceptance.sh [BUILD_DIR] [OUT_DIR]
-#     BUILD_DIR 默认 build-p3，OUT_DIR 默认 data/bench/p3/acceptance_<UTC时间戳>
+#     BUILD_DIR 默认 build，OUT_DIR 默认 data/bench/p3/acceptance_<UTC时间戳>
 #
 # 覆盖：
 #   1. bench_gpu（Bayer/BGR 稳态延迟、PSNR、显存增量）
@@ -17,7 +17,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-BUILD=${1:-$ROOT/build-p3}
+BUILD=${1:-$ROOT/build}
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 OUT=${2:-$ROOT/data/bench/p3/acceptance_$STAMP}
 LIVE=$BUILD/hik_quad_live
